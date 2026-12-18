@@ -61,7 +61,8 @@ function markStatusCancelled(msgId) {
 
 function sanitizeFileName(raw) {
   const clean = basename(String(raw || 'file.bin')).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
-  return clean && clean !== '.' && clean !== '..' ? clean : 'file.bin';
+  const safe = clean.replace(/^\.+/, '');
+  return safe && safe !== '.' && safe !== '..' ? safe : 'file.bin';
 }
 import {
   getWallet,
@@ -1367,6 +1368,11 @@ function expireActiveSandbox(s, now) {
 function settleSandboxReservation(chatId, s, statusMsgId, failed) {
   const reservation = s.sandboxReservations?.[statusMsgId];
   if (!reservation) return null;
+  if (failed && reservation.pendingCharge) {
+    // Charge in flight or session crashed mid-enqueue: leave the reservation
+    // for the caller to settle once the charge state is known.
+    return null;
+  }
   if (failed) {
     const { dailyKey, amount, bonus } = reservation;
     const reason = `Refund: sandbox failed (${statusMsgId})`;
@@ -1381,8 +1387,10 @@ function settleSandboxReservation(chatId, s, statusMsgId, failed) {
         }
       }
     }
-    const used = dailySandboxCount.get(dailyKey) || 0;
-    if (used > 0) dailySandboxCount.set(dailyKey, used - 1);
+    if (dailyKey) {
+      const used = dailySandboxCount.get(dailyKey) || 0;
+      if (used > 0) dailySandboxCount.set(dailyKey, used - 1);
+    }
   }
   delete s.sandboxReservations[statusMsgId];
   saveSessionsNow();
@@ -1440,16 +1448,83 @@ async function dispatchCloudSandbox(cfg, { chatId, statusMsgId, fileId = '', fil
   const warmBusy = Boolean(sess.warmVmRunId && sess.activeRunId === sess.warmVmRunId);
   const hasQueuedTasks = Boolean(sess.warmTaskQueue?.length);
   const warmIdle = !sess.activeRunId && (hasLiveWarmVm(sess) || (sess.warmVmRunId && hasQueuedTasks));
-  if (!isRelay && (warmBusy || warmIdle) && Boolean(sess.warmVmIsWin) === isWinTask && (Number(sess.warmTaskCount || 0) < MAX_WARM_TASKS || isAdminUser)) {
+  // Warm VM queue goes through the exact same quota/reservation gate as cold dispatch.
+  let warmQueueAllowed = !isRelay && (warmBusy || warmIdle) && Boolean(sess.warmVmIsWin) === isWinTask
+    && (Number(sess.warmTaskCount || 0) < MAX_WARM_TASKS || isAdminUser);
+  if (warmQueueAllowed && !isAdminUser && !isRelay) {
+    const usedBeforeQ = dailySandboxCount.get(dk) || 0;
+    if (usedBeforeQ >= DAILY_SANDBOX_LIMIT) {
+      warmQueueAllowed = false;
+    } else if (cfg.paidMode && usedBeforeQ >= DAILY_FREE_SANDBOX) {
+      const hasBonus = Number(getWallet(chatId).bonusSandbox || 0) > 0;
+      const wCfgQ = getWalletConfig();
+      const balQ = Number(getWallet(chatId).balanceVnd || 0);
+      if (!hasBonus && balQ < Number(wCfgQ.sandboxPriceVnd || 0)) warmQueueAllowed = false;
+    }
+  }
+  if (warmQueueAllowed) {
     if (!Array.isArray(sess.warmTaskQueue)) sess.warmTaskQueue = [];
+    const qReserved = [];
+    let qCharged = 0;
+    let qBonus = false;
+    const qFileName = sanitizeFileName(fileName || 'task');
+    const qPrompt = String(prompt || getT(lang).sandboxDefaultPrompt(sanitizeFileName(fileName || '') || 'file')).slice(0, 4000);
+    const qFileId = String(fileId || '');
+    const qExtraFiles = Array.isArray(extraFiles) ? extraFiles.slice(0, 14) : [];
+    const qModel = String(model || '1');
+    const qLang = String(lang || 'vi');
+    // Publish the reservation BEFORE any await so a concurrent dispatch or
+    // cancel callback always sees the reserved slot and can settle/refund it.
+    sess.sandboxReservations ??= {};
+    sess.sandboxReservations[statusMsgId] = {
+      dailyKey: !isAdminUser ? dk : '',
+      amount: 0,
+      bonus: false,
+      round: 0,
+      startedAt: Date.now(),
+      runId: String(sess.warmVmRunId || ''),
+      isWin: isWinTask,
+      queued: true,
+      pendingCharge: !isAdminUser,
+      repo: String(sess.activeRepo || cfg.ghRepo || ''),
+    };
+    if (!isAdminUser) {
+      const usedBeforeQ = dailySandboxCount.get(dk) || 0;
+      if (cfg.paidMode && usedBeforeQ >= DAILY_FREE_SANDBOX) {
+        const bonus = consumeBonusTurn(chatId, 'sandbox');
+        if (bonus.ok) qBonus = true;
+        else {
+          const wCfg = getWalletConfig();
+          const debit = debitWallet(chatId, wCfg.sandboxPriceVnd, `Sandbox queue: ${qFileName}`, 'sandbox');
+          if (!debit.ok) {
+            delete sess.sandboxReservations[statusMsgId];
+            saveSessionsNow();
+            await tgApi(cfg.botToken, 'editMessageText', {
+              chat_id: chatId,
+              message_id: statusMsgId,
+              text: `⚡ ĐÃ HẾT ${DAILY_FREE_SANDBOX}/${DAILY_FREE_SANDBOX} LƯỢT MÁY ẢO MIỄN PHÍ HÔM NAY\n━━━━━━━━━━━━━━━━━━━━\n🔄 Reset tự động lúc 00:00 (GMT+7)\n🎁 Mời bạn bè (/ref) nhận ngay +${REF_REWARD_REFERRER_VM} lượt VM miễn phí\n💰 Hoặc mua thêm: ${formatVnd(debit.requiredVnd)} / lượt VM (Ví: ${formatVnd(debit.balanceVnd)})`,
+              reply_markup: topupButtons(),
+            });
+            return;
+          }
+          qCharged = debit.chargedVnd;
+        }
+      }
+      dailySandboxCount.set(dk, usedBeforeQ + 1);
+    }
+    Object.assign(sess.sandboxReservations[statusMsgId], {
+      amount: qCharged,
+      bonus: qBonus,
+      pendingCharge: false,
+    });
     sess.warmTaskQueue.push({
       statusMsgId,
-      fileId: String(fileId || ''),
-      fileName: sanitizeFileName(fileName || ''),
-      extraFiles: Array.isArray(extraFiles) ? extraFiles.slice(0, 14) : [],
-      prompt: String(prompt || getT(lang).sandboxDefaultPrompt(sanitizeFileName(fileName || '') || 'file')).slice(0, 4000),
-      model: String(model || '1'),
-      lang: String(lang || 'vi'),
+      fileId: qFileId,
+      fileName: qFileName === 'task' && !fileName ? '' : qFileName,
+      extraFiles: qExtraFiles,
+      prompt: qPrompt,
+      model: qModel,
+      lang: qLang,
     });
     sess.warmTaskCount = Number(sess.warmTaskCount || 0) + 1;
     if (!warmBusy) {
@@ -3544,23 +3619,40 @@ export function handleTelegramWebhook(req, res) {
           if (uploadChunkQueues.get(uid) === next) uploadChunkQueues.delete(uid);
           release();
         };
-        req.on('aborted', () => { aborted = true; try { req.unpipe(ws); } catch {} try { ws.destroy(); } catch {} cleanupTmp(); done(); });
-        req.on('error', () => { aborted = true; try { req.unpipe(ws); } catch {} try { ws.destroy(); } catch {} cleanupTmp(); done(); });
+        const abortChunk = () => {
+          if (aborted) return;
+          aborted = true;
+          try { req.unpipe(ws); } catch {}
+          const finishAbort = () => { cleanupTmp(); done(); };
+          if (ws.closed) finishAbort();
+          else {
+            ws.once('close', finishAbort);
+            try { ws.destroy(); } catch { finishAbort(); }
+          }
+        };
+        req.on('aborted', abortChunk);
+        req.on('error', abortChunk);
         req.on('data', (c) => {
           if (aborted) return;
           bytes += c.length;
           if (bytes > MAX_CHUNK_BYTES || existingSize + bytes > MAX_TG_FILE_BYTES) {
             aborted = true;
-            req.unpipe(ws);
-            ws.destroy();
-            cleanupTmp();
+            try { req.unpipe(ws); } catch {}
+            const finishTooLarge = () => { cleanupTmp(); done(); };
+            if (ws.closed) finishTooLarge();
+            else {
+              ws.once('close', finishTooLarge);
+              try { ws.destroy(); } catch { finishTooLarge(); }
+            }
             if (!res.headersSent) {
               res.writeHead(413, { 'content-type': 'application/json' });
               res.end('{"ok":false,"error":"file_too_large"}');
             }
             try { req.destroy(); } catch {}
-            done();
           }
+        });
+        req.on('close', () => {
+          if (!aborted && !req.complete) abortChunk();
         });
         req.pipe(ws);
         ws.on('finish', () => {
@@ -3616,8 +3708,16 @@ export function handleTelegramWebhook(req, res) {
         }
         tmpPath = join(TG_LOCAL_TMP, `up_${uid}.bin`);
         namedDir = join(TG_LOCAL_TMP, `job_${uid}`);
+        let tmpStat = null;
+        try { tmpStat = statSync(tmpPath); } catch {}
+        if (!tmpStat || !tmpStat.isFile()) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end('{"ok":false,"error":"tmp_missing"}');
+          return;
+        }
         mkdirSync(namedDir, { recursive: true });
         finalPath = join(namedDir, safeName);
+        if (statSync(namedDir).isDirectory() === false) throw new Error('bad_dir');
         renameSync(tmpPath, finalPath);
         tmpPath = '';
         const st = statSync(finalPath);
@@ -4108,10 +4208,11 @@ export function handleTelegramWebhook(req, res) {
         clearActiveSandbox(s);
         scheduleSaveSessions();
         for (const { statusMsgId } of queuedTasks) {
+          settleSandboxReservation(chatId, s, statusMsgId, true);
           tgApi(cfg.botToken, 'editMessageText', {
             chat_id: chatId,
             message_id: statusMsgId,
-            text: '⚠️ Tác vụ đang chờ đã dừng vì máy ảo chuyển chặng. Vui lòng gửi lại yêu cầu.',
+            text: '⚠️ Tác vụ đang chờ đã dừng vì máy ảo chuyển chặng. Đã hoàn lượt, vui lòng gửi lại yêu cầu.',
             reply_markup: { inline_keyboard: [] },
           }).catch(() => {});
         }
@@ -4168,6 +4269,7 @@ export function handleTelegramWebhook(req, res) {
               s.warmTaskQueue = [];
               if (failedActive) clearActiveSandbox(s);
               else if (!s.activeRunId) s.activeRepo = '';
+              for (const qStatus of queuedStatuses) settleSandboxReservation(chatId, s, qStatus, true);
             }
             const refund = matchesReservation ? settleSandboxReservation(chatId, s, smid, true) : null;
             scheduleSaveSessions();
