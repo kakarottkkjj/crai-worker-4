@@ -67,7 +67,8 @@ async function auditWorker(name, specs) {
   const prompt = [
     `You are an automated principal security & full-stack auditor (${name}).`,
     'Trace cross-file interactions and report ONLY concrete, high-confidence CRITICAL or HIGH bugs (runtime crashes, HTTP 500, auth/billing bypass, Warm VM/Relay desync, silent failures).',
-    'If clean, return {"bugs":[]}. Output ONLY raw JSON (no markdown): {"bugs":[{"severity":"CRITICAL|HIGH","file":"...","line":123,"summary":"..."}]}',
+    'Keep each summary under 30 words. Report at most 10 bugs.',
+    'If clean, return {"bugs":[]}. Output ONLY raw JSON (no markdown, no prose before or after): {"bugs":[{"severity":"CRITICAL|HIGH","file":"...","line":123,"summary":"..."}]}',
     '',
     code,
   ].join('\n');
@@ -83,7 +84,7 @@ async function auditWorker(name, specs) {
       body: JSON.stringify({
         model: '1',
         stream: false,
-        max_tokens: 4096,
+        max_tokens: 8192,
         reasoning_effort: 'none',
         messages: [{ role: 'user', content: prompt }],
       }),
@@ -120,8 +121,21 @@ async function auditWorker(name, specs) {
           }
         }
       }
-      if (end > firstBrace) parsed = JSON.parse(txt.slice(firstBrace, end + 1));
-      else throw new Error(`audit response is not valid JSON (len=${txt.length})`);
+      if (end > firstBrace) {
+        try { parsed = JSON.parse(txt.slice(firstBrace, end + 1)); } catch {}
+      }
+      if (!parsed) {
+        // Model output was truncated before closing the JSON object; salvage any complete bug objects.
+        const salvaged = [];
+        const re = /\{\s*"severity"\s*:\s*"(CRITICAL|HIGH)"\s*,\s*"file"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"line"\s*:\s*(\d+)\s*,\s*"summary"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}/g;
+        for (const m of txt.matchAll(re)) {
+          try {
+            salvaged.push({ severity: m[1], file: JSON.parse(`"${m[2]}"`), line: Number(m[3]), summary: JSON.parse(`"${m[4]}"`) });
+          } catch {}
+        }
+        if (salvaged.length === 0) throw new Error(`audit response is not valid JSON (len=${txt.length}, head=${JSON.stringify(txt.slice(0, 120))})`);
+        parsed = { bugs: salvaged };
+      }
     }
     if (!Array.isArray(parsed?.bugs)) throw new Error('audit response must contain a bugs array');
     return parsed.bugs.filter((b) => b && (b.severity === 'CRITICAL' || b.severity === 'HIGH'));
