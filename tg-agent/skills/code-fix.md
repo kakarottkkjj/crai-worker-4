@@ -1,3 +1,8 @@
+---
+name: code-fix
+description: Source code audit, bug fixing, refactoring and build verification for JS/TS/Python/Go/Rust/Java/web projects.
+---
+
 # Skill: Code Audit, Bug Fix & Build Verification
 
 ## Trigger
