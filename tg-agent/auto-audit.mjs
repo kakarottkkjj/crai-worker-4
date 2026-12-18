@@ -84,6 +84,7 @@ async function auditWorker(name, specs) {
         model: '1',
         stream: false,
         max_tokens: 4096,
+        reasoning_effort: 'none',
         messages: [{ role: 'user', content: prompt }],
       }),
       signal: AbortSignal.timeout(180_000),
@@ -91,7 +92,13 @@ async function auditWorker(name, specs) {
     if (!r.ok) throw new Error(`audit API returned HTTP ${r.status}`);
     const j = await r.json();
     let txt = String(j?.choices?.[0]?.message?.content || '').trim();
-    txt = txt.replace(/^```(?:json)?\s*|\s*```$/g, '');
+    if (!txt) throw new Error(`audit API returned empty content (finish=${j?.choices?.[0]?.finish_reason || '?'})`);
+    txt = txt.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    const firstBrace = txt.indexOf('{');
+    const lastBrace = txt.lastIndexOf('}');
+    if (firstBrace > 0 || lastBrace !== txt.length - 1) {
+      if (firstBrace !== -1 && lastBrace > firstBrace) txt = txt.slice(firstBrace, lastBrace + 1);
+    }
     const parsed = JSON.parse(txt);
     if (!Array.isArray(parsed?.bugs)) throw new Error('audit response must contain a bugs array');
     return parsed.bugs.filter((b) => b && (b.severity === 'CRITICAL' || b.severity === 'HIGH'));
