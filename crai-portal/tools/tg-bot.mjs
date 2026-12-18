@@ -1893,6 +1893,7 @@ async function handleChatStream(cfg, chatId, userText, imageDataUrl = '') {
   let overallTimer = null;
   let msgId = null;
   let pushedUserMsg = false;
+  let streamedAny = false;
   const rollbackUserMsg = () => {
     if (pushedUserMsg && Number(s.chatEpoch || 0) === startEpoch && s.messages[s.messages.length - 1]?.role === 'user') {
       s.messages.pop();
@@ -1996,6 +1997,7 @@ async function handleChatStream(cfg, chatId, userText, imageDataUrl = '') {
             model: s.model,
             messages: outgoingMessages,
             stream: true,
+            reasoning_effort: 'none',
           }),
           signal: AbortSignal.any([streamAc.signal, AbortSignal.timeout(120_000)]),
         });
@@ -2104,7 +2106,7 @@ async function handleChatStream(cfg, chatId, userText, imageDataUrl = '') {
               try { streamAc.abort(); } catch {}
               try { reader.cancel().catch(() => {}); } catch {}
               reject(new Error('stream_idle_timeout'));
-            }, 35_000);
+            }, 60_000);
           }),
         ]);
         let resChunk;
@@ -2115,6 +2117,7 @@ async function handleChatStream(cfg, chatId, userText, imageDataUrl = '') {
         }
         const { done, value } = resChunk;
         if (done) break;
+        streamedAny = true;
         buf += dec.decode(value, { stream: true });
         const lines = buf.split(/\r?\n/);
         buf = lines.pop() || '';
@@ -2122,7 +2125,8 @@ async function handleChatStream(cfg, chatId, userText, imageDataUrl = '') {
         await flush(false);
       }
     } catch (readErr) {
-      if (!content.trim()) throw readErr;
+      if (!content.trim() && !reasoning.trim() && !streamedAny) throw readErr;
+      console.error('[tg-bot] chat stream interrupted:', readErr?.message || readErr, 'content_len=' + content.length, 'reasoning_len=' + reasoning.length);
     } finally {
       clearTimeout(overallTimer);
     }
