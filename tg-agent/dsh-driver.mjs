@@ -67,9 +67,9 @@ export function buildDshHomeConfig(opts) {
   lines.push('    providers:');
   lines.push('      crai:');
   lines.push('        displayName: CRAI');
-  lines.push('        apiKeyEnv: CRAI_API_KEY');
+  lines.push('        apiKeyEnv: CRAI_LLM_KEY');
   lines.push('        api: openai-completions');
-  lines.push(`        baseURL: ${yamlStr(apiBase)}`);
+  lines.push(`        baseURL: ${yamlStr(opts.llmBase || apiBase)}`);
   lines.push(`        defaultContextWindow: ${contextWindow}`);
   lines.push(`        defaultMaxTokens: ${maxTokens}`);
   lines.push('        models:');
@@ -112,7 +112,7 @@ export function buildDshHomeConfig(opts) {
     lines.push('        args:');
     lines.push(`          - ${yamlStr(mcpServerPath)}`);
     lines.push('        env:');
-    lines.push('          TG_BOT_TOKEN: !!js "process.env.TG_BOT_TOKEN ?? \'\'"');
+    lines.push('          CRAI_TG_CAP: !!js "process.env.CRAI_TG_CAP ?? \'\'"');
     lines.push('          TG_CHAT_ID: !!js "process.env.TG_CHAT_ID ?? \'\'"');
     lines.push('          TG_STATUS_MSG_ID: !!js "process.env.TG_STATUS_MSG_ID ?? \'\'"');
     lines.push('          TG_PROXY_BASE: !!js "process.env.TG_PROXY_BASE ?? \'\'"');
@@ -181,8 +181,18 @@ export async function runDshTurn(opts) {
     permissionMode = 'danger-full-access',
     timeoutMs = 4_000_000,
     onEvent = null,
+    signal = null,
   } = opts;
   return await new Promise((resolveDone) => {
+    if (signal?.aborted) {
+      resolveDone({
+        ok: false, completed: false, exitCode: -1, sessionId, aborted: true,
+        finalReply: '', finalReason: null, timedOut: false,
+        toolCalls: [], toolResults: [], todos: null, errors: ['aborted'],
+        stderrTail: '', spawnError: '',
+      });
+      return;
+    }
     const args = [dshBin, '--profile', 'headless', '--json', '--permission-mode', permissionMode, '--approval-policy', 'never'];
     if (sessionId) args.push('--session-id', sessionId);
     let child;
@@ -196,13 +206,14 @@ export async function runDshTurn(opts) {
       });
     } catch (e) {
       resolveDone({
-        ok: false, completed: false, exitCode: -1, sessionId,
+        ok: false, completed: false, exitCode: -1, sessionId, aborted: false,
         finalReply: '', finalReason: null, timedOut: false,
         toolCalls: [], toolResults: [], todos: null, errors: [String(e?.message || e)],
         stderrTail: '', spawnError: String(e?.message || e),
       });
       return;
     }
+    child.stdin.on('error', () => {});
     const toolCalls = [];
     const toolResults = [];
     const errors = [];
@@ -221,17 +232,27 @@ export async function runDshTurn(opts) {
     let activeToolCalls = 0;
     let lastStdoutAt = Date.now();
     let idleWatch = null;
+    let aborted = false;
+
+    const onAbort = () => {
+      if (settled) return;
+      aborted = true;
+      killTree(child);
+      finish(-1);
+    };
 
     const finish = (exitCode, spawnError = '') => {
       if (settled) return;
       settled = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
       if (timer) clearTimeout(timer);
       if (closeGrace) clearTimeout(closeGrace);
       if (idleWatch) clearInterval(idleWatch);
       resolveDone({
-        ok: exitCode === 0 && !timedOut,
-        completed: finalReason?.kind === 'completed' && !timedOut,
+        ok: exitCode === 0 && !timedOut && !aborted,
+        completed: finalReason?.kind === 'completed' && !timedOut && !aborted,
         exitCode,
+        aborted,
         sessionId: newSessionId || sessionId,
         finalReply: String(finalReply || '').trim(),
         finalReason: finalReason || null,
@@ -343,9 +364,17 @@ export async function runDshTurn(opts) {
       setTimeout(() => finish(-1), 3000);
     }, Math.max(10_000, timeoutMs));
 
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) { onAbort(); return; }
+    }
     try {
-      child.stdin.end(String(prompt || ''), 'utf8');
-    } catch {}
+      child.stdin.end(String(prompt || ''), 'utf8', (err) => {
+        if (err) finish(-1, String(err));
+      });
+    } catch (e) {
+      finish(-1, String(e?.message || e));
+    }
   });
 }
 
@@ -360,18 +389,19 @@ export async function runDshTask(opts) {
     permissionMode = 'danger-full-access',
     timeoutMs = 4_000_000,
     onEvent = null,
+    signal = null,
   } = opts;
   let sid = readSessionFile(sessionFile);
-  let res = await runDshTurn({ dshBin, dshHome, cwd, prompt, env, sessionId: sid, permissionMode, timeoutMs, onEvent });
-  if (sid && !res.completed && (res.exitCode !== 0 || res.spawnError) && !res.timedOut) {
+  let res = await runDshTurn({ dshBin, dshHome, cwd, prompt, env, sessionId: sid, permissionMode, timeoutMs, onEvent, signal });
+  if (sid && !res.completed && !res.aborted && !signal?.aborted && (res.exitCode !== 0 || res.spawnError) && !res.timedOut) {
     const errTxt = `${res.stderrTail}\n${res.errors.join('\n')}`;
     if (/session|recorded in|adopt|unknown|not found/i.test(errTxt) && res.toolCalls.length === 0) {
       try { if (sessionFile && existsSync(sessionFile)) unlinkSync(sessionFile); } catch {}
       sid = '';
-      res = await runDshTurn({ dshBin, dshHome, cwd, prompt, env, sessionId: '', permissionMode, timeoutMs, onEvent });
+      res = await runDshTurn({ dshBin, dshHome, cwd, prompt, env, sessionId: '', permissionMode, timeoutMs, onEvent, signal });
     }
   }
-  if (res.sessionId && sessionFile) {
+  if (res.sessionId && sessionFile && !res.aborted && !signal?.aborted) {
     try {
       await mkdir(dirname(sessionFile), { recursive: true });
       await writeFile(sessionFile, res.sessionId.trim() + '\n', 'utf8');

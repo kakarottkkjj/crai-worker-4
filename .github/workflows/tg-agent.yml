@@ -63,6 +63,7 @@ jobs:
       - name: Checkout runner
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
           sparse-checkout: |
             tg-agent
 
@@ -962,6 +963,7 @@ jobs:
       - name: Checkout runner
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
           sparse-checkout: |
             tg-agent
 
@@ -1077,7 +1079,7 @@ jobs:
 
   report-sandbox-failure:
     needs: [agent-sandbox, agent-sandbox-windows]
-    if: ${{ !cancelled() && (needs.agent-sandbox.result == 'failure' || needs.agent-sandbox-windows.result == 'failure') }}
+    if: ${{ always() && (needs.agent-sandbox.result == 'failure' || needs.agent-sandbox.result == 'cancelled' || needs.agent-sandbox-windows.result == 'failure' || needs.agent-sandbox-windows.result == 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

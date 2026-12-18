@@ -10,7 +10,7 @@ import { randomBytes } from 'node:crypto';
 const IS_WIN = process.platform === 'win32';
 const WORK_DIR = resolve(process.env.CRAI_WORK_DIR || (IS_WIN ? 'C:\\crai-work' : '/tmp/crai-sandbox-work'));
 const TG_PROXY_BASE = (process.env.TG_PROXY_BASE || 'https://crai.dpdns.org/api/telegram').replace(/\/+$/, '');
-const BOT_TOKEN = process.env.TG_BOT_TOKEN || '';
+const CAP = process.env.CRAI_TG_CAP || '';
 const CHAT_ID = process.env.TG_CHAT_ID || '';
 const STATUS_MSG_ID = Number(process.env.TG_STATUS_MSG_ID || 0);
 const SENT_LOG = (process.env.CRAI_TG_SENT_LOG || '').trim();
@@ -67,13 +67,13 @@ async function appendSent(entry) {
 }
 
 async function tgRpc(method, body) {
-  if (!BOT_TOKEN) return { ok: false, error: 'missing bot token' };
+  if (!CAP) return { ok: false, error: 'missing run capability' };
   try {
     const r = await fetch(`${TG_PROXY_BASE}/rpc/${method}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${BOT_TOKEN}`,
+        'Authorization': `Bearer ${CAP}`,
       },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(30_000),
@@ -85,7 +85,7 @@ async function tgRpc(method, body) {
 }
 
 async function sendFile(args) {
-  if (!BOT_TOKEN || !CHAT_ID) return { isError: true, text: 'Telegram delivery is not configured in this environment.' };
+  if (!CAP || !CHAT_ID) return { isError: true, text: 'Telegram delivery is not configured in this environment.' };
   let abs;
   try { abs = safeWorkPath(args?.path); }
   catch (err) { return { isError: true, text: `Tool error: ${err?.message || String(err)}` }; }
@@ -111,7 +111,7 @@ async function sendFile(args) {
       const cr = await fetch(`${TG_PROXY_BASE}/upload-chunk?id=${uid}`, {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${BOT_TOKEN}`,
+          'Authorization': `Bearer ${CAP}`,
           'Content-Type': 'application/octet-stream',
         },
         body: buf,
@@ -129,7 +129,7 @@ async function sendFile(args) {
     const fr = await fetch(`${TG_PROXY_BASE}/upload-finish`, {
       method: 'POST',
       headers: {
-        'Authorization': `Bearer ${BOT_TOKEN}`,
+        'Authorization': `Bearer ${CAP}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
@@ -154,7 +154,7 @@ async function sendFile(args) {
 }
 
 async function updateStatus(args) {
-  if (!BOT_TOKEN || !CHAT_ID || !STATUS_MSG_ID) return { isError: true, text: 'Status message not configured.' };
+  if (!CAP || !CHAT_ID || !STATUS_MSG_ID) return { isError: true, text: 'Status message not configured.' };
   const text = String(args?.text || '').trim();
   if (!text) return { isError: true, text: 'Empty status text.' };
   const r = await tgRpc('editMessageText', {

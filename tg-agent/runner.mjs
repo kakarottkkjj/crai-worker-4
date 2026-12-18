@@ -14,7 +14,8 @@ import { mkdir, readFile, writeFile, appendFile, readdir, stat, lstat, open, chm
 import { join, resolve, basename, dirname, sep, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createServer } from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
@@ -68,6 +69,87 @@ let spillCounter = 0;
 let todoSummaryLine = '';
 let hasPendingTodos = false;
 const bgJobs = new Map(); // jobId -> { child, logPath, cmd, startedAt, done, exitCode }
+
+// Runner lease heartbeat state (bot reconciles via /sandbox-heartbeat).
+let runnerPhase = 'idle';
+let heartbeatSeq = 0;
+let stopRequested = false;
+const abortController = new AbortController();
+let heartbeatTimer = null;
+let heartbeatNow = null;
+let taskStartedAt = 0;
+
+// Time left before the soft relay budget / hard VM lifetime cap.
+function remainingMs() {
+  return Math.max(30_000, Math.min(RELAY_TIME_BUDGET_MS - (Date.now() - taskStartedAt), VM_MAX_LIFE_MS - (Date.now() - RUNNER_STARTED_AT), 4_200_000));
+}
+
+// Per-run capability for DSH/MCP: the bot token never enters the agent env.
+function mintRunCap() {
+  const iat = Math.floor(Date.now() / 1000);
+  const payload = {
+    v: 1,
+    chat: String(CHAT_ID),
+    run: String(process.env.GH_RUN_ID || ''),
+    msg: Number(STATUS_MSG_ID) || 0,
+    round: Number(RELAY_ROUND) || 0,
+    iat,
+    exp: iat + 21600,
+    scope: ['rpc', 'upload', 'apikey', 'hb'],
+  };
+  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = createHmac('sha256', BOT_TOKEN).update('c1.' + body).digest('base64url');
+  return `c1.${body}.${sig}`;
+}
+
+// 15s heartbeat plus an immediate send. A stop reply aborts the active task.
+function startHeartbeat() {
+  if (!process.env.GH_RUN_ID || !BOT_TOKEN || !CHAT_ID) return;
+  let inFlight = false;
+  let pending = false;
+  const send = async () => {
+    if (stopRequested) return;
+    if (inFlight) { pending = true; return; }
+    inFlight = true;
+    try {
+      do {
+        pending = false;
+        try {
+          const r = await fetch(`${TG_PROXY_BASE}/sandbox-heartbeat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${BOT_TOKEN}` },
+            body: JSON.stringify({
+              chat_id: CHAT_ID,
+              run_id: process.env.GH_RUN_ID,
+              relay_round: RELAY_ROUND,
+              state: runnerPhase,
+              status_msg_id: STATUS_MSG_ID,
+              seq: ++heartbeatSeq,
+            }),
+            signal: AbortSignal.timeout(8_000),
+          });
+          if (r.ok) {
+            const j = await r.json().catch(() => null);
+            if (j?.stop === true && !stopRequested) {
+              stopRequested = true;
+              abortController.abort();
+            }
+          }
+        } catch {}
+      } while (pending && !stopRequested);
+    } finally {
+      inFlight = false;
+    }
+  };
+  heartbeatNow = send;
+  heartbeatTimer = setInterval(send, 15_000);
+  heartbeatTimer.unref?.();
+  send();
+}
+
+function sendHeartbeatNow() {
+  try { heartbeatNow?.(); } catch {}
+}
 
 // dsh-inspired append-only JSONL session log (source of truth for audit & recovery)
 async function logEvent(type, data) {
@@ -140,7 +222,7 @@ async function compactContext(messages, force = false) {
         content: 'Summarize the investigation state concisely (max 2500 chars) as structured bullets: 1) Files/targets verified, 2) Exact findings (offsets, keys, classes, methods, URLs, flags), 3) Files/patches/scripts already created & test results, 4) Remaining steps. Keep ONLY verified facts.',
       },
       { role: 'user', content: JSON.stringify(middle).slice(0, 120_000) },
-    ], false);
+    ], false, TOOLS, { deadlineAt: Date.now() + remainingMs() });
     const summary = ck?.choices?.[0]?.message?.content?.trim();
     if (summary) {
       messages.length = 0;
@@ -816,12 +898,12 @@ async function runSubagentLoop(task) {
     await compactContext(subMsgs);
     let res;
     try {
-      res = await callLlm(subMsgs, true, SUBAGENT_TOOLS);
+      res = await callLlm(subMsgs, true, SUBAGENT_TOOLS, { deadlineAt: Date.now() + remainingMs() });
     } catch (e) {
       const msg = String(e?.message || e);
       if (/413|context_length|too large|maximum context/i.test(msg)) {
         await compactContext(subMsgs, true);
-        res = await callLlm(subMsgs, true, SUBAGENT_TOOLS).catch(() => null);
+        res = await callLlm(subMsgs, true, SUBAGENT_TOOLS, { deadlineAt: Date.now() + remainingMs() }).catch(() => null);
       }
       if (!res) break;
     }
@@ -904,11 +986,13 @@ function runBashNoStdin(cmd, timeoutMs = 180_000) {
     let timedOut = false;
     let settled = false;
     let graceTimer = null;
+    let exitGraceTimer = null;
     const finish = (extraErr = '') => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (graceTimer) clearTimeout(graceTimer);
+      if (exitGraceTimer) clearTimeout(exitGraceTimer);
       resolveDone({ stdout: out, stderr: err + extraErr });
     };
     const timer = setTimeout(() => {
@@ -923,11 +1007,23 @@ function runBashNoStdin(cmd, timeoutMs = 180_000) {
     child.stdout.on('data', (c) => { if (out.length < MAX_CAPTURE) out += c.toString('utf8'); });
     child.stderr.on('data', (c) => { if (err.length < MAX_CAPTURE) err += c.toString('utf8'); });
     child.on('exit', () => {
-      clearTimeout(timer);
+      // Keep the original timer armed: the shell may have exited while a detached
+      // grandchild still holds stdout/stderr open. Clean up after a short grace so
+      // the tool call can never hang on inherited pipes.
+      if (settled || exitGraceTimer) return;
+      exitGraceTimer = setTimeout(() => {
+        try { shellIsolation.killJob(jobTag); } catch {}
+        try { child.stdout.destroy(); } catch {}
+        try { child.stderr.destroy(); } catch {}
+        finish(timedOut
+          ? `\n[timed out after ${Math.round(timeoutMs / 1000)}s — use job_start for long builds]`
+          : '\n[command exited but a background child kept stdout/stderr open; 2s grace timed out — cleaned up; use job_start for long builds]');
+      }, 2000);
     });
     child.on('close', (code) => {
       clearTimeout(timer);
       if (graceTimer) clearTimeout(graceTimer);
+      if (exitGraceTimer) clearTimeout(exitGraceTimer);
       const extra = timedOut
         ? `\n[timed out after ${Math.round(timeoutMs / 1000)}s — use job_start for long builds]`
         : (code !== 0 ? `\n[exit ${code ?? 'err'}]` : '');
@@ -1314,7 +1410,11 @@ async function executeTool(name, args, isSubagent = false, skillBudget = null) {
   }
 }
 
-async function callLlm(messages, allowTools = true, toolSet = TOOLS) {
+async function callLlm(messages, allowTools = true, toolSet = TOOLS, opts = {}) {
+  const requestedDeadline = Number(opts?.deadlineAt);
+  const deadlineAt = Number.isFinite(requestedDeadline) && requestedDeadline > 0
+    ? requestedDeadline
+    : Date.now() + 300_000;
   const payloadObj = {
     model: MODEL,
     messages,
@@ -1331,6 +1431,7 @@ async function callLlm(messages, allowTools = true, toolSet = TOOLS) {
   const BACKOFFS = [3000, 5000, 8000, 12000, 15000, 20000, 25000];
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
     try {
+      const timeoutMs = Math.max(1000, Math.min(300_000, deadlineAt - Date.now()));
       const r = await fetch(`${API_BASE}/chat/completions`, {
         method: 'POST',
         headers: {
@@ -1339,7 +1440,7 @@ async function callLlm(messages, allowTools = true, toolSet = TOOLS) {
           'User-Agent': 'opencode/latest/2.0.26/cli',
         },
         body: bodyStr,
-        signal: AbortSignal.timeout(300_000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       const text = await r.text();
       if (r.ok) {
@@ -1367,9 +1468,139 @@ async function callLlm(messages, allowTools = true, toolSet = TOOLS) {
     }
     const baseDelay = BACKOFFS[Math.min(attempt - 1, BACKOFFS.length - 1)];
     const jitter = Math.floor(Math.random() * 3000);
-    await new Promise((res) => setTimeout(res, baseDelay + jitter));
+    const delay = baseDelay + jitter;
+    if (Date.now() + delay + 5000 > deadlineAt) throw lastErr;
+    await new Promise((res) => setTimeout(res, delay));
   }
   throw lastErr;
+}
+
+// Localhost-only OpenAI-compatible proxy for DSH. The real API key stays in the
+// runner; the agent gets a random per-task key that is valid only while this
+// server is alive, and only on /v1/*.
+function startLlmProxy(upstreamBase, upstreamKey) {
+  return new Promise((resolveStart, rejectStart) => {
+    const llmKey = randomBytes(32).toString('hex');
+    const base = String(upstreamBase || '').replace(/\/+$/, '');
+    const expectedAuth = Buffer.from(`Bearer ${llmKey}`, 'utf8');
+    const server = createServer(async (req, res) => {
+      try {
+        const auth = Buffer.from(String(req.headers.authorization || ''), 'utf8');
+        if (auth.length !== expectedAuth.length || !timingSafeEqual(auth, expectedAuth)) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Unauthorized' } }));
+          return;
+        }
+        const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+        if (reqUrl.pathname !== '/v1' && !reqUrl.pathname.startsWith('/v1/')) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Not found' } }));
+          return;
+        }
+        const fwdPath = reqUrl.pathname.slice('/v1'.length) || '/';
+        const target = `${base}${fwdPath}${reqUrl.search}`;
+        const MAX_BODY = 64 * 1024 * 1024;
+        const chunks = [];
+        let total = 0;
+        for await (const chunk of req) {
+          total += chunk.length;
+          if (total > MAX_BODY) {
+            res.writeHead(413, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: 'Request too large' } }));
+            req.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        }
+        const method = String(req.method || 'POST').toUpperCase();
+        const hasBody = method !== 'GET' && method !== 'HEAD';
+        const upstream = await fetch(target, {
+          method,
+          headers: {
+            'Content-Type': req.headers['content-type'] || 'application/json',
+            'Accept': req.headers.accept || '*/*',
+            'Authorization': `Bearer ${upstreamKey}`,
+            'User-Agent': 'crai-llm-proxy/1.0',
+          },
+          body: hasBody ? Buffer.concat(chunks) : undefined,
+          signal: AbortSignal.timeout(900_000),
+        });
+        const headers = {};
+        for (const h of ['content-type', 'cache-control', 'x-request-id', 'retry-after']) {
+          const v = upstream.headers.get(h);
+          if (v) headers[h] = v;
+        }
+        res.writeHead(upstream.status, headers);
+        try { res.socket?.setNoDelay?.(true); } catch {}
+        if (upstream.body) {
+          await pipeline(Readable.fromWeb(upstream.body), res);
+        } else {
+          res.end();
+        }
+      } catch (err) {
+        if (!res.headersSent) {
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'LLM proxy upstream error' } }));
+        } else {
+          try { res.destroy(); } catch {}
+        }
+      }
+    });
+    server.on('error', rejectStart);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      const port = addr && typeof addr === 'object' ? addr.port : 0;
+      resolveStart({
+        llmKey,
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        close: () => new Promise((resolveClose) => {
+          const fallback = setTimeout(resolveClose, 3000);
+          try {
+            server.close(() => {
+              clearTimeout(fallback);
+              resolveClose();
+            });
+          } catch {
+            clearTimeout(fallback);
+            resolveClose();
+          }
+          try { server.closeAllConnections?.(); } catch {}
+        }),
+      });
+    });
+  });
+}
+
+// Validate a relay tar before extraction (GNU tar on Linux). Only regular files
+// and directories are allowed; absolute paths, parent traversal, symlinks,
+// hardlinks, devices and FIFOs are rejected.
+async function validateTarMembers(tarPath) {
+  const env = {
+    PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+    HOME: process.env.HOME || '/tmp',
+    LC_ALL: 'C',
+  };
+  const namesRes = await execFileAsync('tar', ['-tzf', tarPath], { timeout: 30_000, maxBuffer: 32 * 1024 * 1024, env });
+  const verboseRes = await execFileAsync('tar', ['-tvzf', tarPath], { timeout: 30_000, maxBuffer: 32 * 1024 * 1024, env });
+  const names = String(namesRes.stdout || '').split('\n').filter((l) => l.length > 0);
+  const entries = String(verboseRes.stdout || '').split('\n').filter((l) => l.length > 0);
+  if (names.length !== entries.length) {
+    throw new Error(`tar member listing mismatch (${names.length} names vs ${entries.length} entries)`);
+  }
+  for (const name of names) {
+    if (name.startsWith('/') || name.startsWith('\\') || /^[A-Za-z]:/.test(name)) {
+      throw new Error(`tar contains an absolute path: ${name.slice(0, 160)}`);
+    }
+    if (name.split(/[\\/]+/).includes('..')) {
+      throw new Error(`tar contains parent traversal: ${name.slice(0, 160)}`);
+    }
+  }
+  for (const line of entries) {
+    const type = line[0];
+    if (type !== '-' && type !== 'd') {
+      throw new Error(`tar contains a non-regular member: ${line.slice(0, 160)}`);
+    }
+  }
 }
 
 async function loadRelevantSkills(fileName, prompt, minScore = 9, maxChars = 32_000) {
@@ -1392,7 +1623,9 @@ async function loadRelevantSkills(fileName, prompt, minScore = 9, maxChars = 32_
 }
 
 async function runTask(warmRound = 0) {
-  const taskStartedAt = Date.now();
+  runnerPhase = 'running';
+  try {
+  taskStartedAt = Date.now();
   await mkdir(WORK_DIR, { recursive: true });
   if (!IS_WIN && warmRound === 0) {
     await shellIsolation.verify();
@@ -1424,8 +1657,8 @@ async function runTask(warmRound = 0) {
   // Fetch linked user's own Portal API key in JS memory (never exposed in GH inputs or shell env)
   if (BOT_TOKEN && CHAT_ID && warmRound === 0) {
     try {
-      const kRes = await fetch(`${TG_PROXY_BASE}/sandbox-api-key?chat_id=${encodeURIComponent(CHAT_ID)}`, {
-        headers: { 'Authorization': `Bearer ${BOT_TOKEN}` },
+      const kRes = await fetch(`${TG_PROXY_BASE}/sandbox-api-key`, {
+        headers: { 'Authorization': `Bearer ${mintRunCap()}` },
         signal: AbortSignal.timeout(6_000),
       });
       if (kRes.ok) {
@@ -1454,17 +1687,58 @@ async function runTask(warmRound = 0) {
         await writeFile(wsTar, buf);
         if (IS_WIN) {
           const pyBin = existsSync('C:\\re-tools\\venv\\Scripts\\python.exe') ? 'C:\\re-tools\\venv\\Scripts\\python.exe' : 'python';
-          await execFileAsync(pyBin, [
-            '-c',
-            'import sys, tarfile; tarfile.open(sys.argv[1], "r:gz").extractall(sys.argv[2])',
-            wsTar, WORK_DIR,
-          ], { timeout: 60_000 });
+          // Validate every member first, then extract with filter='data'; fall back
+          // to a manual containment-checked extraction on pre-3.12 Python.
+          const pyTarGuard = [
+            'import os, sys, tarfile',
+            'tar_path, dest = sys.argv[1], os.path.realpath(sys.argv[2])',
+            'bad = []',
+            'with tarfile.open(tar_path, "r:gz") as tf:',
+            '    members = tf.getmembers()',
+            '    for m in members:',
+            '        norm = m.name.replace(chr(92), "/")',
+            '        parts = [p for p in norm.split("/") if p not in ("", ".")]',
+            '        if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":") or ".." in parts or not (m.isreg() or m.isdir()):',
+            '            bad.append(m.name)',
+            '    if bad:',
+            '        sys.stderr.write("unsafe tar members: " + ", ".join(repr(b) for b in bad[:10]) + chr(10))',
+            '        sys.exit(3)',
+            '    try:',
+            '        tf.extractall(dest, filter="data")',
+            '    except TypeError:',
+            '        for m in members:',
+            '            target = os.path.realpath(os.path.join(dest, m.name))',
+            '            if not (target == dest or target.startswith(dest + os.sep)):',
+            '                sys.stderr.write("unsafe tar target: " + repr(m.name) + chr(10))',
+            '                sys.exit(3)',
+            '            if m.isdir():',
+            '                os.makedirs(target, exist_ok=True)',
+            '            else:',
+            '                os.makedirs(os.path.dirname(target), exist_ok=True)',
+            '                src = tf.extractfile(m)',
+            '                if src is None:',
+            '                    continue',
+            '                with open(target, "wb") as out:',
+            '                    while True:',
+            '                        chunk = src.read(1048576)',
+            '                        if not chunk:',
+            '                            break',
+            '                        out.write(chunk)',
+          ].join('\n');
+          await execFileAsync(pyBin, ['-c', pyTarGuard, wsTar, WORK_DIR], { timeout: 60_000 });
         } else {
-          await execFileAsync('tar', ['-xzf', wsTar, '-C', WORK_DIR], { timeout: 60_000 });
+          await validateTarMembers(wsTar);
+          await execFileAsync('tar', [
+            '-xzf', wsTar, '-C', WORK_DIR,
+            '--no-same-owner', '--no-same-permissions', '--no-overwrite-dir',
+          ], { timeout: 60_000 });
         }
         if (!IS_WIN) await chmod(WORK_DIR, 0o777).catch(() => {});
       }
-    } catch {}
+    } catch (e) {
+      console.error('[runner] Workspace restore skipped:', String(e?.message || e).replace(/\s+/g, ' ').slice(0, 500));
+      await logEvent('workspace_restore_error', { error: String(e?.message || e).slice(0, 300) }).catch(() => {});
+    }
   }
 
   const downloadedFiles = await downloadAllTelegramFiles();
@@ -1667,21 +1941,27 @@ async function runTask(warmRound = 0) {
     });
   };
 
+  let llmProxy = null;
+  try {
   if (USE_DSH) {
     await updateStatus('⚙️ Khởi chạy dsh agent...', true);
     try {
       const dshBin = await findDshBin();
       if (!dshBin) throw new Error('dsh CLI not found (install @deepseek-ai/dsh)');
+      // Start the localhost LLM proxy before writing the DSH home so the config
+      // only ever points at this ephemeral endpoint.
+      llmProxy = await startLlmProxy(API_BASE, API_KEY);
       const dshHome = process.env.CRAI_DSH_HOME && process.env.CRAI_DSH_HOME.trim()
         ? resolve(process.env.CRAI_DSH_HOME.trim())
         : join(RUNNER_PRIV_DIR, 'dsh-home');
       const sentLogPath = join(RUNNER_PRIV_DIR, 'tg-sent.jsonl');
       const todoFilePath = join(RUNNER_PRIV_DIR, 'tg-todo.json');
-      const dshSessionFile = join(RUNNER_PRIV_DIR, 'dsh-session.txt');
+      // Session file is per status message so each warm task starts fresh.
+      const dshSessionFile = join(RUNNER_PRIV_DIR, `dsh-session-${Number(STATUS_MSG_ID) || 0}.txt`);
       try { await writeFile(sentLogPath, '', 'utf8'); } catch {}
       try { await writeFile(todoFilePath, '[]', 'utf8'); } catch {}
       await writeDshHome(dshHome, {
-        apiBase: API_BASE,
+        apiBase: llmProxy.baseUrl,
         model: MODEL,
         skillsDir: existsSync(DSH_SKILLS_DIR) ? DSH_SKILLS_DIR : '',
         mcpServerPath: DSH_MCP_SERVER_PATH,
@@ -1718,17 +1998,20 @@ async function runTask(warmRound = 0) {
             HOME: WORK_DIR,
             LANG: 'C.UTF-8',
           };
+      // Explicit allowlist: no platform secrets (bot token, API key, GitHub
+      // tokens) ever enter the DSH process or its MCP child.
       const dshEnv = {
-        ...process.env,
+        ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
+        ...(process.env.TEMP ? { TEMP: process.env.TEMP } : {}),
+        ...(process.env.TMP ? { TMP: process.env.TMP } : {}),
+        LANG: process.env.LANG || 'C.UTF-8',
         ...dshToolEnv,
         DSH_HOME: dshHome,
-        DSH_PERMISSION_MODE: DSH_PERMISSION_MODE,
-        CRAI_DSH_PERSONA_PREFIX: buildDshAgentsMd({ workDir: WORK_DIR, isWin: IS_WIN, langName: LANG_NAME }),
+        DSH_PERMISSION_MODE,
         DSH_TELEMETRY_DISABLED: '1',
-        CRAI_API_KEY: API_KEY,
-        CRAI_API_BASE: API_BASE,
-        CRAI_MODEL: MODEL,
-        TG_BOT_TOKEN: BOT_TOKEN,
+        CRAI_DSH_PERSONA_PREFIX: buildDshAgentsMd({ workDir: WORK_DIR, isWin: IS_WIN, langName: LANG_NAME }),
+        CRAI_LLM_KEY: llmProxy.llmKey,
+        CRAI_TG_CAP: mintRunCap(),
         TG_CHAT_ID: CHAT_ID,
         TG_STATUS_MSG_ID: String(STATUS_MSG_ID || ''),
         TG_PROXY_BASE,
@@ -1805,13 +2088,13 @@ async function runTask(warmRound = 0) {
         }
       };
       const buildPrompt = (text) => `${text}\n\n[Quan trọng: Mọi file làm việc nằm trong workspace hiện tại; dùng đường dẫn tương đối khi gọi mcp__tg__send_file. Kết thúc bằng báo cáo ngắn gọn bằng ${LANG_NAME}.]`;
-      const remainingMs = () => Math.max(30_000, Math.min(RELAY_TIME_BUDGET_MS - (Date.now() - taskStartedAt), VM_MAX_LIFE_MS - (Date.now() - RUNNER_STARTED_AT), 4_200_000));
       dshCtx = {
         dshBin, dshHome, dshEnv, dshSessionFile, consumeSentLog, consumeTodoFile, buildPrompt, remainingMs, onDshEvent,
         runFollowup: async (promptText, opts = {}) => {
           const r = await runDshTask({
             dshBin, dshHome, cwd: WORK_DIR, prompt: buildPrompt(promptText), env: dshEnv,
             sessionFile: dshSessionFile, permissionMode: DSH_PERMISSION_MODE, timeoutMs: remainingMs(), onEvent: onDshEvent,
+            signal: abortController.signal,
           });
           await applyDshResult(r, opts);
           return r;
@@ -1822,7 +2105,7 @@ async function runTask(warmRound = 0) {
         const errTxt = (dshRes.errors || []).join('; ') || dshRes.finalReason?.error?.message || dshStderrTail.slice(-500);
         console.error('[runner] dsh turn did not complete:', String(errTxt).slice(0, 500).replace(/Bearer\s+\S+/gi, 'Bearer [redacted]'));
         // One resume nudge if the agent stopped early or hit step/loop/paused reason
-        if (!dshRes.timedOut && dshRes.sessionId && (dshRes.exitCode === 0 || /completed|step|max|loop|turn|interrupt/i.test(String(dshRes.finalReason?.kind || '')))) {
+        if (!dshRes.timedOut && !dshRes.aborted && !abortController.signal.aborted && dshRes.sessionId && (dshRes.exitCode === 0 || /completed|step|max|loop|turn|interrupt/i.test(String(dshRes.finalReason?.kind || '')))) {
           const nudge = 'Continue the user task from where you stopped. Do not repeat completed steps. If finished, send any missing deliverables via mcp__tg__send_file and give the final concise report.';
           await dshCtx.runFollowup(nudge, { resumed: true, overwriteReply: false });
         }
@@ -1839,7 +2122,7 @@ async function runTask(warmRound = 0) {
   }
 
   // dsh mode: hard deliverable gate + independent QA judge loop (resumes the same dsh session)
-  if (USE_DSH && dshCtx && dshSessionId) {
+  if (USE_DSH && dshCtx && dshSessionId && !abortController.signal.aborted && remainingMs() >= 120_000) {
     const withinBudget = () => Date.now() - taskStartedAt < RELAY_TIME_BUDGET_MS - 60_000
       && Date.now() - RUNNER_STARTED_AT < VM_MAX_LIFE_MS - 60_000;
     const buildDeliverableNudge = (missingWebShots, sentImagesCount) => (missingWebShots
@@ -1850,7 +2133,7 @@ async function runTask(warmRound = 0) {
           ? 'You have NOT sent the requested source files yet! Do not reply with text only. Package the full decompiled source/asm (code_*.java, smali, decompiled/, resources, manifest) into <basename>-source.zip (or send the code/smali/decompiled files directly via mcp__tg__send_file) together with a concise report, verify the zip is non-empty, then finish with a concise summary.'
           : 'You have NOT sent a complete deliverable bundle yet! Before finishing: 1) Run a real verification test — for any patched/rebuilt .apk, you MUST run crai-emu test <patched.apk> emu_test.png (adb install + launch + logcat crash check + screenshot); for other builds run bash demo/verify.sh / python3 -m py_compile / apksigner verify, 2) For reverse/decompile/full-source/build tasks a single loose .py/.json/.js/.so does NOT count — upload the required .zip source/artifact bundle (or standalone finished .apk/.exe/.dll/.msi) directly via mcp__tg__send_file, and 3) Give your final concise summary with the exact verification result.');
     for (let cycle = 0; cycle < 4; cycle++) {
-      if (timeBudgetHit || !withinBudget()) break;
+      if (timeBudgetHit || !withinBudget() || abortController.signal.aborted || remainingMs() < 120_000) break;
       let didFollowup = false;
       const sentImagesCount = sentFileNames.filter((n) => /\.(png|jpe?g|webp)$/i.test(String(n || ''))).length;
       const missingWebShots = isWebUiTask && sentImagesCount < 2;
@@ -1860,7 +2143,7 @@ async function runTask(warmRound = 0) {
         await updateStatus('📦 Agent chưa gửi đủ thành phẩm — đang nhắc bổ sung...', true);
         await dshCtx.runFollowup(buildDeliverableNudge(missingWebShots, sentImagesCount), { resumed: true, overwriteReply: false });
         didFollowup = true;
-        if (timeBudgetHit) break;
+        if (timeBudgetHit || abortController.signal.aborted) break;
         continue;
       }
       if ((expectsDeliverable || isWebUiTask || downloadedFiles.length > 0) && qaRound < MAX_QA_ROUNDS) {
@@ -1939,7 +2222,7 @@ async function runTask(warmRound = 0) {
                 `AGENT_DRAFT_REPORT:\n${(finalReply || '').slice(0, 2500)}`,
               ].filter(Boolean).join('\n\n'),
             },
-          ], false);
+          ], false, TOOLS, { deadlineAt: Date.now() + remainingMs() });
           const rawQa = (qaRes?.choices?.[0]?.message?.content || '').trim();
           parsedQa = parseQaVerdict(rawQa);
           if (!parsedQa) qaErr = `invalid or unparseable QA JSON: ${rawQa.slice(0, 160) || '(empty)'}`;
@@ -1960,7 +2243,7 @@ async function runTask(warmRound = 0) {
           finalReply = '';
           await dshCtx.runFollowup(`INDEPENDENT QA REVIEW FAILED (Round ${qaRound}/${MAX_QA_ROUNDS}). Fix ALL issues below, re-run real verification tests, upload any missing/updated files or screenshots via mcp__tg__send_file, and then summarize:\n- ${qaIssues.slice(0, 6).join('\n- ')}`, { resumed: true, overwriteReply: false });
           didFollowup = true;
-          if (timeBudgetHit) break;
+          if (timeBudgetHit || abortController.signal.aborted) break;
           continue;
         }
         break;
@@ -1970,6 +2253,7 @@ async function runTask(warmRound = 0) {
   }
 
   for (let step = 1; USE_DSH ? false : step <= MAX_STEPS; step++) {
+    if (abortController.signal.aborted) break;
     if (Date.now() - taskStartedAt >= RELAY_TIME_BUDGET_MS || Date.now() - RUNNER_STARTED_AT >= VM_MAX_LIFE_MS) {
       timeBudgetHit = true;
       break;
@@ -1978,7 +2262,7 @@ async function runTask(warmRound = 0) {
     await compactContext(messages);
     let res;
     try {
-      res = await callLlm(messages);
+      res = await callLlm(messages, true, TOOLS, { deadlineAt: Date.now() + remainingMs() });
     } catch (err) {
       const errMsg = String(err?.message || err);
       const isOverflow = /(context_length|maximum context|too many tokens|token limit|prompt is too long|413)/i.test(errMsg);
@@ -2051,7 +2335,8 @@ async function runTask(warmRound = 0) {
         continue;
       }
       // Universal Independent QA Judge (evaluates ALL aspects: RE completeness, app/server runtime, UI, data, security, honesty)
-      if ((expectsDeliverable || isWebUiTask || downloadedFiles.length > 0) && qaRound < MAX_QA_ROUNDS && step < MAX_STEPS - 3) {
+      if ((expectsDeliverable || isWebUiTask || downloadedFiles.length > 0) && qaRound < MAX_QA_ROUNDS && step < MAX_STEPS - 3
+        && remainingMs() >= 120_000 && !abortController.signal.aborted) {
         qaRound++;
         await updateStatus(`🔍 QA Độc lập đang kiểm định chất lượng (vòng ${qaRound}/${MAX_QA_ROUNDS})...`, true);
         let wsFiles = '';
@@ -2133,7 +2418,7 @@ async function runTask(warmRound = 0) {
                 `AGENT_DRAFT_REPORT:\n${(finalReply || '').slice(0, 2500)}`,
               ].filter(Boolean).join('\n\n'),
             },
-          ], false);
+          ], false, TOOLS, { deadlineAt: Date.now() + remainingMs() });
           const rawQa = (qaRes?.choices?.[0]?.message?.content || '').trim();
           parsedQa = parseQaVerdict(rawQa);
           if (!parsedQa) qaErr = `invalid or unparseable QA JSON: ${rawQa.slice(0, 160) || '(empty)'}`;
@@ -2212,7 +2497,7 @@ async function runTask(warmRound = 0) {
 
   // Auto-Relay: if time budget (~5h15m) or MAX_STEPS hit while work/todos remain unfinished,
   // snapshot workspace to VPS and trigger the next continuation chunk seamlessly!
-  if (!completedNormally && (hasPendingTodos || (timeBudgetHit && filesSent === 0)) && RELAY_ROUND < MAX_RELAY_ROUNDS) {
+  if (!completedNormally && !abortController.signal.aborted && (hasPendingTodos || (timeBudgetHit && filesSent === 0)) && RELAY_ROUND < MAX_RELAY_ROUNDS) {
     for (const j of bgJobs.values()) {
       if (!j.done) {
         try { j.child.kill('SIGKILL'); } catch {}
@@ -2297,6 +2582,9 @@ async function runTask(warmRound = 0) {
   // If tool loop ended without a final text answer, force 1 final synthesis call
   // (without tools) so the user ALWAYS receives a complete report!
   if (!finalReply) {
+    if (remainingMs() < 120_000 || abortController.signal.aborted) {
+      // Not enough budget for another LLM round-trip; fall through to the fallback text.
+    } else {
     await updateStatus('📝 Đang tổng hợp báo cáo kết quả chi tiết...', true);
     if (USE_DSH) {
       try {
@@ -2314,7 +2602,7 @@ async function runTask(warmRound = 0) {
               `RECENT_TOOL_EVIDENCE:\n${dshToolEvidence.slice(-18).join('\n').slice(0, 6000) || '(none)'}`,
             ].join('\n'),
           },
-        ], false);
+        ], false, TOOLS, { deadlineAt: Date.now() + remainingMs() });
         const m = synth?.choices?.[0]?.message;
         finalReply = typeof m?.content === 'string' ? m.content.trim() : '';
       } catch (e) {
@@ -2326,12 +2614,13 @@ async function runTask(warmRound = 0) {
         content: `Stop calling tools and write a SHORT, concise executive summary (bullet points, under 1200 chars) STRICTLY in ${LANG_NAME}: state what was found, the final result/deliverables produced, and key conclusions. No wall of text.`,
       });
       try {
-        const synth = await callLlm(messages, false);
+        const synth = await callLlm(messages, false, TOOLS, { deadlineAt: Date.now() + remainingMs() });
         const m = synth?.choices?.[0]?.message;
         finalReply = typeof m?.content === 'string' ? m.content.trim() : '';
       } catch (e) {
         console.error('Could not prepare final response');
       }
+    }
     }
   }
 
@@ -2468,7 +2757,8 @@ async function runTask(warmRound = 0) {
   }).catch(() => {});
 
   // Distill reusable technical lesson AFTER delivering results to user (0ms user wait!)
-  if (stepCount >= 5 && downloadedFiles.length > 0 && finalReply.length >= 120) {
+  if (stepCount >= 5 && downloadedFiles.length > 0 && finalReply.length >= 120
+    && remainingMs() >= 120_000 && !abortController.signal.aborted) {
     try {
       const distill = await callLlm([
         {
@@ -2479,7 +2769,7 @@ async function runTask(warmRound = 0) {
           role: 'user',
           content: `Files: ${allNamesStr}\nTask: ${USER_PROMPT.slice(0, 400)}\nFinal Report:\n${finalReply.slice(0, 5000)}`,
         },
-      ], false);
+      ], false, TOOLS, { deadlineAt: Date.now() + remainingMs() });
       const rawJson = (distill?.choices?.[0]?.message?.content || '').trim().replace(/^```(?:json)?\s*|\s*```$/g, '');
       const parsed = JSON.parse(rawJson);
       if (parsed?.save && parsed?.id && parsed?.content && parsed.content.length >= 80) {
@@ -2498,17 +2788,27 @@ async function runTask(warmRound = 0) {
       }
     } catch {}
   }
+  } finally {
+    if (llmProxy) await llmProxy.close().catch(() => {});
+  }
+  } finally {
+    runnerPhase = 'idle';
+    sendHeartbeatNow();
+  }
 }
 
 async function main() {
   let warmRound = 0;
+  const canHeartbeat = !!(process.env.GH_RUN_ID && BOT_TOKEN && CHAT_ID);
+  if (canHeartbeat) startHeartbeat();
   await runTask(0);
 
   // Keep VM warm & alive until idle timeout (45m) or VM max lifetime (335m)
-  if (!process.env.GH_RUN_ID || !BOT_TOKEN || !CHAT_ID) return;
+  if (!canHeartbeat) return;
   let idleStartedAt = Date.now();
-  while (Date.now() - RUNNER_STARTED_AT < VM_MAX_LIFE_MS && Date.now() - idleStartedAt < WARM_IDLE_TIMEOUT_MS) {
+  while (!stopRequested && Date.now() - RUNNER_STARTED_AT < VM_MAX_LIFE_MS && Date.now() - idleStartedAt < WARM_IDLE_TIMEOUT_MS) {
     await new Promise((r) => setTimeout(r, 2500));
+    if (stopRequested) break;
     let pollJson = null;
     try {
       const pr = await fetch(
@@ -2517,7 +2817,7 @@ async function main() {
       );
       if (pr.ok) pollJson = await pr.json().catch(() => null);
     } catch {}
-    if (pollJson?.stop) break;
+    if (pollJson?.stop || stopRequested) break;
     if (pollJson?.task) {
       warmRound++;
       const tk = pollJson.task;
@@ -2557,6 +2857,8 @@ async function main() {
       idleStartedAt = Date.now();
     }
   }
+  if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+  heartbeatNow = null;
   for (const j of bgJobs.values()) {
     if (!j.done) {
       try { j.child.kill('SIGKILL'); } catch {}
