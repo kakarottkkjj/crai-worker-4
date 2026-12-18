@@ -2159,6 +2159,7 @@ async function handleChatStream(cfg, chatId, userText, imageDataUrl = '') {
       maybeUnlockReferral(cfg, chatId);
     }
   } catch (err) {
+    console.error('[tg-bot] chat error:', err?.message || err, err?.stack ? String(err.stack).split('\n').slice(0,3).join(' | ') : '');
     rollbackUserMsg();
     rollbackChat();
     const errText = '❌ Chưa thể hoàn tất yêu cầu. Vui lòng thử lại sau.';
