@@ -99,6 +99,7 @@ const MAX_HISTORY_TURNS = 16; // 8 user+assistant pairs
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days persistent memory
 const DAILY_SANDBOX_LIMIT = Number(process.env.TG_DAILY_SANDBOX_LIMIT || 50);
 const WARM_IDLE_MS = 25_000; // Maximum age of an idle runner heartbeat.
+const LIVE_RUN_STALE_MS = 2 * 60 * 60 * 1000; // Max age of an un-heartbeated warm run before reconcile releases it.
 const DAILY_FREE_SANDBOX = Number(process.env.TG_FREE_SANDBOX_DAILY || 1); // 1 free 6h VM session/day
 const DAILY_FREE_CHAT = Number(process.env.TG_FREE_CHAT_DAILY || 50); // 50 free AI chats/day
 const MAX_CONCURRENT_VMS = Number(process.env.TG_MAX_CONCURRENT_VMS || 20); // hard cap on simultaneous sandbox VMs
@@ -271,7 +272,13 @@ setInterval(() => {
   sweepOldTgFiles(TG_LOCAL_TMP, 30 * 60 * 1000, protectedPaths, protectedNames);
   sweepOldTgFiles(join(TG_LOCAL_ROOT, 'data'), 30 * 60 * 1000, protectedPaths, protectedNames);
   pruneDailyCounts();
-}, 15 * 60 * 1000).unref();
+  if (typeof reconcileSessions === 'function') {
+    try {
+      const n = reconcileSessions(Date.now());
+      if (n > 0) console.log(`[tg-bot] reconcileSessions released ${n} stale session(s)`);
+    } catch (e) { console.error('[tg-bot] reconcileSessions err:', e?.message || e); }
+  }
+}, 5 * 60 * 1000).unref();
 
 // Persistent lightweight session state (saved to /opt/crai/tg-sessions.json so restarts never wipe memory/lastFile!)
 const SESSIONS_FILE = '/opt/crai/tg-sessions.json';
@@ -1183,6 +1190,10 @@ function getT(lang) {
 }
 
 loadSessionsFromDisk();
+try {
+  const n = reconcileSessions(Date.now());
+  if (n > 0) console.log(`[tg-bot] startup reconcileSessions released ${n} stale session(s)`);
+} catch (e) { console.error('[tg-bot] startup reconcileSessions err:', e?.message || e); }
 
 function mainKeyboard(lang) {
   const t = getT(lang);
@@ -1354,6 +1365,104 @@ function clearActiveSandbox(s) {
   s.activeStatusMsgId = 0;
   s.activeRunAt = 0;
   if (!s.warmVmRunId) s.activeRepo = '';
+}
+
+// A runner that has not sent any heartbeat/poll within this window is dead.
+// Used by reconcileSessions() to release leaked warm VM slots, queue and quota.
+
+function reconcileSessions(now = Date.now()) {
+  let changed = 0;
+  let cfg = null;
+  try { cfg = loadEnvFile(); } catch {}
+  for (const [chatId, s] of sessions) {
+    if (!s || typeof s !== 'object') continue;
+    let dirty = false;
+    const hasRun = Boolean(s.activeRunId || s.warmVmRunId);
+
+    // 1) Reservation-level: any reservation whose run never registered or died.
+    // A reservation is only alive while tied to a currently-live warm VM.
+    if (s.sandboxReservations && typeof s.sandboxReservations === 'object') {
+      for (const [smid, res] of Object.entries(s.sandboxReservations)) {
+        if (!res || typeof res !== 'object') {
+          delete s.sandboxReservations[smid];
+          dirty = true;
+          continue;
+        }
+        const startedAt = Number(res.startedAt || 0);
+        const resRun = String(res.runId || '');
+        const pendingCharge = Boolean(res.pendingCharge);
+        const liveResRun = resRun && resRun === String(s.warmVmRunId || '') && hasLiveWarmVm(s, now);
+        const queued = Boolean(res.queued);
+        const grace = pendingCharge ? 5 * 60_000 : (queued ? 10 * 60_000 : LIVE_RUN_STALE_MS);
+        const expired = !liveResRun && startedAt > 0 && now - startedAt > grace;
+        if (!expired) continue;
+        try { settleSandboxReservation(chatId, s, smid, true); } catch {}
+        dirty = true;
+        const statusNum = Number(smid || 0);
+        if (statusNum && typeof tgApi === 'function' && cfg?.botToken) {
+          tgApi(cfg.botToken, 'editMessageText', {
+            chat_id: chatId,
+            message_id: statusNum,
+            text: '⚠️ Máy ảo đã dừng. Đã hoàn lượt, vui lòng gửi lại yêu cầu.',
+            reply_markup: { inline_keyboard: [] },
+          }).catch(() => {});
+        }
+      }
+    }
+    if (!hasRun) {
+      if (dirty) changed++;
+      continue;
+    }
+
+    // 2) Warm VM lifecycle: heartbeat is stale beyond idle window, or max VM life elapsed.
+    const warmSeen = Number(s.warmVmSeenAt || 0);
+    const startedAt = Number(s.activeRunAt || 0);
+    const warmAlive = s.warmVmRunId && warmSeen && (now - warmSeen <= WARM_IDLE_MS);
+    const pendingRun = String(s.activeRunId || '').startsWith('pending:');
+    const runTooOld = hasRun && startedAt > 0 && (now - startedAt > LIVE_RUN_STALE_MS);
+    const shouldRelease = !pendingRun && (runTooOld || (s.warmVmRunId && !warmAlive));
+    if (shouldRelease) {
+      const queuedTasks = Array.isArray(s.warmTaskQueue) ? [...s.warmTaskQueue] : [];
+      for (const task of queuedTasks) {
+        const smid = Number(task?.statusMsgId || 0);
+        if (!smid) continue;
+        try { settleSandboxReservation(chatId, s, smid, true); } catch {}
+        if (cfg?.botToken) {
+          tgApi(cfg.botToken, 'editMessageText', {
+            chat_id: chatId,
+            message_id: smid,
+            text: '⚠️ Máy ảo đã dừng. Đã hoàn lượt, vui lòng gửi lại yêu cầu.',
+            reply_markup: { inline_keyboard: [] },
+          }).catch(() => {});
+        }
+      }
+      if (s.activeStatusMsgId) {
+        try { settleSandboxReservation(chatId, s, s.activeStatusMsgId, true); } catch {}
+      }
+      if (s.sandboxReservations && typeof s.sandboxReservations === 'object') {
+        for (const smid of Object.keys(s.sandboxReservations)) {
+          const res = s.sandboxReservations[smid];
+          if (res && res.startedAt && now - Number(res.startedAt) > 10 * 60_000) {
+            try { settleSandboxReservation(chatId, s, smid, true); } catch {}
+          }
+        }
+      }
+      s.warmVmRunId = '';
+      s.warmVmSeenAt = 0;
+      s.warmVmIsWin = false;
+      s.warmTaskQueue = [];
+      s.warmTaskCount = 0;
+      s.activeRunId = '';
+      s.activeStatusMsgId = 0;
+      s.activeRunAt = 0;
+      s.activeRepo = '';
+      dirty = true;
+    }
+
+    if (dirty) changed++;
+  }
+  if (changed > 0) saveSessionsNow();
+  return changed;
 }
 
 function expireActiveSandbox(s, now) {
