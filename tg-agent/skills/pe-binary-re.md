@@ -1,3 +1,8 @@
+---
+name: pe-binary-re
+description: PE/ELF/native binary reverse engineering: disassembly, byte patching, anti-tamper/CRC bypass, UPX unpack, keygen.
+---
+
 # Skill: Binary / PE / ELF / Native `.so` Reverse Engineering
 
 ## Trigger
