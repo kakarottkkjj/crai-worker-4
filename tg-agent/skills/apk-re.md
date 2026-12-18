@@ -1,3 +1,8 @@
+---
+name: apk-re
+description: Android APK reverse engineering: jadx/apktool decompile, smali/native .so patching, repack, zipalign, apksigner verify, KernelSU emulator testing.
+---
+
 # Skill: Android APK Reverse Engineering, Decompile & Patch
 
 ## Trigger
