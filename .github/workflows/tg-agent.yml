@@ -66,10 +66,16 @@ jobs:
           sparse-checkout: |
             tg-agent
 
-      - name: Setup Node 22
+      - name: Setup Node 24
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
+
+      - name: Install dsh agent runtime
+        run: |
+          npm install -g @deepseek-ai/dsh@0.3.0-rc.3 >/dev/null
+          echo "$(npm prefix -g)/bin" >> "$GITHUB_PATH"
+          dsh --version
 
       - name: Cache RE Toolbox
         id: cache-re
@@ -939,6 +945,10 @@ jobs:
           CRAI_MODEL: ${{ inputs.model }}
           TG_LANG: ${{ inputs.lang }}
           TG_RELAY_ROUND: ${{ inputs.relay_round }}
+          CRAI_ENGINE: dsh
+          CRAI_DSH_PERMISSION_MODE: danger-full-access
+          CRAI_DSH_CONTEXT_WINDOW: '256000'
+          CRAI_DSH_MAX_TOKENS: '32768'
           NODE_PATH: /tmp/pw-tools/node_modules
           DATA_PYTHON: /tmp/pw-tools/data-venv/bin/python
         run: node tg-agent/runner.mjs
@@ -955,10 +965,17 @@ jobs:
           sparse-checkout: |
             tg-agent
 
-      - name: Setup Node 22
+      - name: Setup Node 24
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
+
+      - name: Install dsh agent runtime
+        shell: pwsh
+        run: |
+          npm install -g @deepseek-ai/dsh@0.3.0-rc.3
+          echo "$(npm prefix -g)" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          dsh --version
 
       - name: Cache Windows RE Toolbox
         id: cache-re-win
@@ -1052,6 +1069,10 @@ jobs:
           CRAI_MODEL: ${{ inputs.model }}
           TG_LANG: ${{ inputs.lang }}
           TG_RELAY_ROUND: ${{ inputs.relay_round }}
+          CRAI_ENGINE: dsh
+          CRAI_DSH_PERMISSION_MODE: danger-full-access
+          CRAI_DSH_CONTEXT_WINDOW: '256000'
+          CRAI_DSH_MAX_TOKENS: '32768'
         run: node tg-agent/runner.mjs
 
   report-sandbox-failure:

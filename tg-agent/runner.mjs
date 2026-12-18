@@ -6,10 +6,13 @@
 import { execFile, spawn } from 'node:child_process';
 import { createShellIsolation } from './shell-isolation.mjs';
 import { finalDeliveryStatus, transferProgress } from './delivery-status.mjs';
+import { findDshBin, writeDshHome, runDshTask } from './dsh-driver.mjs';
+import { buildDshAgentsMd } from './dsh-agents-md.mjs';
 import { createWriteStream, openSync, closeSync, realpathSync, lstatSync, existsSync, mkdtempSync, chmodSync, constants } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { mkdir, readFile, writeFile, appendFile, readdir, stat, open, chmod } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, appendFile, readdir, stat, lstat, open, chmod } from 'node:fs/promises';
 import { join, resolve, basename, dirname, sep, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
@@ -31,6 +34,10 @@ let FILE_ID = (process.env.TG_FILE_ID || '').trim();
 let RAW_FILE_NAME = (process.env.TG_FILE_NAME || '').trim();
 let EXTRA_FILES_RAW = (process.env.TG_EXTRA_FILES || '').trim();
 let USER_PROMPT = (process.env.TG_PROMPT || 'Hãy phân tích chi tiết file này.').trim();
+// Vietnamese + English intent keywords (accented + unaccented forms) shared by
+// delivery gates, QA, and safety-net bundling.
+const PATCH_INTENT_RE = /(?:\bcrack(?:ed|ing)?\b|\bcr\b|\bbypass\b|\bpatch(?:ed|ing)?\b|\bmod(?:ded|ding)?\b|\bunlock(?:ed|ing)?\b|\bhack(?:ed|ing)?\b|\bkeygen\b|b[ẻe]\s*kh[óo]a|m[ởo]\s*kh[óo]a|(?:^|[^a-zA-Z\u00C0-\u1EF9])vá(?:$|[^a-zA-Z\u00C0-\u1EF9]))/i;
+const SOURCE_INTENT_RE = /(?:d[ịi]ch\s*ng[ưu][ợo]c|dich\s*nguoc|decompil(?:e|ed|er|ation)?|\bdump\b|\bexport\s+(?:source|code)\b|\bextract\s+(?:source|code)\b|\bsource\s*code\b|m[ãa]\s*ngu[ồo]n|ma\s*nguon|\bsource\b|decompiled|code_\d+\.java|\bsmali\b|xem\s+(?:m[ãa]\s*ngu[ồn]|ma\s*nguon|source|code)|l[ấa]y\s+(?:source|code|m[ãa]\s*ngu[ồo]n|ma\s*nguon)|xu[ấa]t\s+(?:source|code|m[ãa]\s*ngu[ồo]n|ma\s*nguon)|zip\s+(?:source|code))/i;
 let MODEL = (process.env.CRAI_MODEL || '1').trim();
 let LANG_CODE = (process.env.TG_LANG || 'vi').trim().toLowerCase();
 const LANG_NAMES = { vi: 'Vietnamese (Tiếng Việt)', en: 'English', zh: 'Simplified Chinese (简体中文)', ru: 'Russian (Русский)' };
@@ -40,6 +47,12 @@ const VM_MAX_LIFE_MS = 335 * 60_000;
 
 const IS_WIN = process.platform === 'win32';
 const WORK_DIR = resolve(process.env.CRAI_WORK_DIR || (IS_WIN ? 'C:\\crai-work' : '/tmp/crai-sandbox-work'));
+// Agent runtime engine: "legacy" (hand-rolled tool loop) or "dsh" (DeepSeek Harness headless).
+const ENGINE = (process.env.CRAI_ENGINE || 'legacy').trim().toLowerCase();
+const USE_DSH = ENGINE === 'dsh';
+const DSH_PERMISSION_MODE = (process.env.CRAI_DSH_PERMISSION_MODE || 'danger-full-access').trim();
+const DSH_MCP_SERVER_PATH = fileURLToPath(new URL('./tg-mcp-server.mjs', import.meta.url));
+const DSH_SKILLS_DIR = fileURLToPath(new URL('./skills', import.meta.url));
 // Keep internal runner logs & background job spill files OUTSIDE WORK_DIR in a private 0700 dir
 // so the sandboxed `nobody` shell cannot plant symlinks to /proc/self/environ!
 const RUNNER_PRIV_DIR = mkdtempSync(join(tmpdir(), 'crai-runner-priv-'));
@@ -909,7 +922,12 @@ function runBashNoStdin(cmd, timeoutMs = 180_000) {
     }, timeoutMs);
     child.stdout.on('data', (c) => { if (out.length < MAX_CAPTURE) out += c.toString('utf8'); });
     child.stderr.on('data', (c) => { if (err.length < MAX_CAPTURE) err += c.toString('utf8'); });
+    child.on('exit', () => {
+      clearTimeout(timer);
+    });
     child.on('close', (code) => {
+      clearTimeout(timer);
+      if (graceTimer) clearTimeout(graceTimer);
       const extra = timedOut
         ? `\n[timed out after ${Math.round(timeoutMs / 1000)}s — use job_start for long builds]`
         : (code !== 0 ? `\n[exit ${code ?? 'err'}]` : '');
@@ -959,6 +977,13 @@ async function executeTool(name, args, isSubagent = false, skillBudget = null) {
     }
     if (name === 'write_file') {
       const abs = safeWorkPath(args?.path);
+      let preSt = null;
+      try {
+        preSt = await lstat(abs);
+      } catch (e) {
+        if (e?.code !== 'ENOENT') throw e;
+      }
+      if (preSt && !preSt.isFile()) return `Tool error: not a regular file: ${args?.path}`;
       await mkdir(resolve(abs, '..'), { recursive: true });
       const fh = await open(abs, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | NOFOLLOW, 0o666);
       try {
@@ -976,6 +1001,8 @@ async function executeTool(name, args, isSubagent = false, skillBudget = null) {
       const target = String(args?.target ?? '');
       const replacement = String(args?.replacement ?? '');
       if (!target) return 'Tool error: empty target';
+      const preSt = await lstat(abs);
+      if (!preSt.isFile()) return `Tool error: not a regular file: ${args?.path}`;
       const fh = await open(abs, constants.O_RDWR | NOFOLLOW);
       try {
         const st = await fh.stat();
@@ -985,7 +1012,12 @@ async function executeTool(name, args, isSubagent = false, skillBudget = null) {
         if (idx < 0) return `Edit failed: exact target not found in ${args?.path}`;
         const updated = orig.slice(0, idx) + replacement + orig.slice(idx + target.length);
         const out = Buffer.from(updated, 'utf8');
-        await fh.write(out, 0, out.length, 0);
+        let written = 0;
+        while (written < out.length) {
+          const { bytesWritten } = await fh.write(out, written, out.length - written, written);
+          if (!bytesWritten) throw new Error(`Short write to ${args?.path}: ${written}/${out.length} bytes`);
+          written += bytesWritten;
+        }
         await fh.truncate(out.length);
         return `Edited ${args?.path} (${orig.length} -> ${updated.length} chars)`;
       } finally {
@@ -1015,15 +1047,18 @@ async function executeTool(name, args, isSubagent = false, skillBudget = null) {
       return String(stdout || '').trim().split('\n').sort().slice(0, 150).join('\n') || '(empty)';
     }
     if (name === 'send_file') {
-      const fn = basename(String(args?.path || ''));
-      let relPath = fn;
+      let abs;
       try {
-        const abs = safeWorkPath(args?.path);
-        const rel = relative(resolve(WORK_DIR), abs);
-        if (rel && !rel.startsWith('..')) relPath = rel.replace(/\\/g, '/');
-      } catch {}
+        abs = safeWorkPath(args?.path);
+      } catch (err) {
+        return `Tool error: ${err?.message || String(err)}`;
+      }
+      const fn = basename(abs);
+      let relPath = fn;
+      const rel = relative(resolve(WORK_DIR), abs);
+      if (rel && !rel.startsWith('..')) relPath = rel.replace(/\\/g, '/');
       await updateStatus(`📤 Đang gửi ${fn}...`, true);
-      const resMsg = await sendTelegramFile(args?.path, args?.caption || '');
+      const resMsg = await sendTelegramFile(abs, args?.caption || '');
       console.log('[delivery] File send attempted');
       if (resMsg.startsWith('Sent ')) {
         const isScreenshot = /\.(png|jpe?g|webp)$/i.test(fn);
@@ -1291,6 +1326,7 @@ async function callLlm(messages, allowTools = true, toolSet = TOOLS) {
   }
   const bodyStr = JSON.stringify(payloadObj);
   let lastErr = null;
+  let parseFailures = 0;
   const MAX_RETRIES = 14;
   const BACKOFFS = [3000, 5000, 8000, 12000, 15000, 20000, 25000];
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
@@ -1311,7 +1347,14 @@ async function callLlm(messages, allowTools = true, toolSet = TOOLS) {
           recentSteps.pop();
           await updateStatus('', true);
         }
-        return JSON.parse(text);
+        try {
+          return JSON.parse(text);
+        } catch (parseErr) {
+          parseFailures++;
+          const err = new Error(`LLM HTTP ${r.status} invalid JSON: ${parseErr?.message || parseErr}`);
+          if (parseFailures > 1) err.nonRetryable = true;
+          throw err;
+        }
       }
       lastErr = new Error(`LLM HTTP ${r.status}: ${text.slice(0, 300)}`);
       lastErr.nonRetryable = ![429, 499, 500, 502, 503, 504].includes(r.status);
@@ -1460,11 +1503,15 @@ async function runTask(warmRound = 0) {
     await updateStatus('🧠 Đã chuẩn bị ngữ cảnh chuyên sâu', true);
   }
 
+  const isPatchIntent = PATCH_INTENT_RE.test(USER_PROMPT);
+  const isSourceIntent = SOURCE_INTENT_RE.test(USER_PROMPT);
   const systemPrompt = [
     `You are CRAI Deep Autonomous Reverse-Engineering & Software Agent running inside a clean ${IS_WIN ? 'Windows' : 'Linux'} workspace (${WORK_DIR}).`,
     'You have real tools: run_bash, read_file, write_file, edit_file, grep_files, list_files, update_todo, job_start/job_status/job_kill (for >3m builds like blutter/ghidra/jadx), run_subagent, run_subagents_parallel (2-4 workers in parallel for complex APKs/binaries!), send_file, load_skill. Prefer grep_files/list_files/edit_file over shell sed/grep; use update_todo on multi-phase tasks.',
     'Work with senior-level depth, honesty, and completeness:',
     `0. MISSING TARGET GUARD (CRITICAL): If the user asks to analyze, decompile, crack, patch, or modify a specific app/APK/EXE/file that is NOT present in \`${WORK_DIR}\` and cannot be downloaded from a real URL the user gave, STOP IMMEDIATELY! NEVER fabricate, simulate, or build a dummy/fake APK/binary just to "crack" or "analyze" it. Reply concisely in 2-3 lines asking the user to upload the actual file directly in this Telegram chat (or send a working download link).`,
+    '0b. CRACK / PATCH / MOD / UNLOCK POLICY (CRITICAL): If the user asks to crack, patch, bypass, mod, unlock, or hack an app/game/binary (keywords: cr, crack, bypass, patch, mod, unlock, keygen, vá, bẻ khóa, mở khóa), you MUST run the COMPLETE pipeline: locate the exact license/key/VIP/IAP/signature decision point -> apply the real patch to .so/.dex/.smali/binary/source -> build/repack/zipalign/sign (APK/APKS) -> verify (apksigner verify; for APK run `crai-emu test <patched.apk> emu_test.png`, check logcat no crash, send realtime `crai-emu snap` screenshots via send_file) -> upload the standalone patched binary AND PATCH_REPORT.md AND a .zip containing patch scripts/source via send_file. NEVER stop after decompiling/dumping (jadx/dump.cs/report.txt) without delivering the patched build. If a full repack is blocked, still deliver the patched component/script + report + zip of produced outputs and state the exact blocker.',
+    '0c. SOURCE / DECOMPILE DELIVERY POLICY (CRITICAL): If the user asks to decompile, dump/export/get source, view source code, or says dịch ngược / dich nguoc / xem mã nguồn / dump source / export source / lấy source / xuất source / zip source / lấy file / mã nguồn, you MUST deliver real source files via send_file: package the full decompiled code/asm (code_*.java, smali, decompiled/, resources, manifest, scripts) into `<basename>-source.zip` (or send the code/smali/decompiled files directly) TOGETHER with a concise report. A text-only reply or report without source files is a FAILURE.',
     '1. EVIDENCE ONLY: Never guess or fabricate. Verify every claim directly from files/bytes/disassembly/decompilation.',
     '2. DEEP AUTONOMOUS EXECUTION: If a file is packed, obfuscated, or encrypted (AXML, XOR, Base64, dex2c, native .so, UPX, PyInstaller, JS obfuscator.io/Webpack, custom packer), peel EVERY layer using specialized tools on PATH (`floss` for hidden/stack strings, `capa` for crypto/anti-debug capabilities, `binwalk -Me` for embedded payloads/firmware, `webcrack` for JS deobfuscation & Webpack unpacking, `pyinstxtractor-ng` for PyInstaller `.exe`, plus custom Python decoder scripts). Call `load_skill` whenever you discover a new technology/packer mid-run.',
     '2b. WEB, UI & SECURITY SELF-TESTING (Playwright + Chromium, `agent-browser`, `lighthouse`, `semgrep`, `gitleaks`, `cloudflared`, `rg` pre-installed on PATH / NODE_PATH=/tmp/pw-tools/node_modules): For any web app/site/API task, ALWAYS start the local server in background via `job_start`, verify HTTP endpoints, use `agent-browser` (compact accessibility-tree browser CLI) or a headless `require("playwright")` script to open pages at desktop (1280x800) and mobile (390x844), assert zero `console.error`/`pageerror`/HTTP>=400, click through core flows, run `semgrep --config auto .` and `gitleaks detect --no-git -s .` (plus `lighthouse` audit if needed) to catch XSS/SQLi/secrets/perf issues, capture verification screenshots, fix any issues found, and upload screenshots + source `.zip` via `send_file` before finishing. BONUS LIVE PREVIEW: You can also launch `cloudflared tunnel --url http://127.0.0.1:<PORT>` via `job_start`, read the `https://*.trycloudflare.com` URL from `job_status`, and share that Live Preview URL in your final reply so the user can test it live on their phone/PC during the 45-minute warm session!',
@@ -1509,19 +1556,44 @@ async function runTask(warmRound = 0) {
   } catch {}
 
   const totalInputBytes = downloadedFiles.reduce((a, f) => a + (f.size || 0), 0);
+  const toolNames = USE_DSH
+    ? {
+        todo: 'todo_write',
+        send: 'mcp__tg__send_file',
+        subagents: 'subagent (song song nhiều lời gọi trong 1 lượt)',
+        bgStart: 'bash/pwsh với run_in_background=true',
+        bgStatus: 'job_output/job_list',
+        web: 'web_search / web_fetch',
+        shell: 'bash (Linux) / pwsh (Windows)',
+      }
+    : {
+        todo: 'update_todo',
+        send: 'send_file',
+        subagents: 'run_subagents_parallel',
+        bgStart: 'job_start',
+        bgStatus: 'job_status',
+        web: 'web_search / fetch_url',
+        shell: 'run_bash',
+      };
   const parallelHint = (downloadedFiles.length >= 2 || totalInputBytes >= 1024 * 1024)
-    ? '\n[Gợi ý điều phối tốc độ: Bước 1 chạy `crai-triage <file>` (<2s). Bước 2 chốt ngay kế hoạch 3-5 bước ngắn bằng `update_todo` (cập nhật tiến độ sau mỗi chặng). Bước 3 ưu tiên gọi `run_subagents_parallel` tách 2-3 nhánh độc lập chạy song song (VD: nhánh 1 dịch ngược Java/Smali/Manifest, nhánh 2 soi Native .so/Resources/Strings) rồi tổng hợp và đóng gói kết quả.]'
+    ? `\n[Gợi ý điều phối tốc độ: Bước 1 chạy \`crai-triage <file>\` (<2s). Bước 2 chốt ngay kế hoạch 3-5 bước ngắn bằng \`${toolNames.todo}\` (cập nhật tiến độ sau mỗi chặng). Bước 3 ưu tiên dùng \`${toolNames.subagents}\` tách 2-3 nhánh độc lập chạy song song (VD: nhánh 1 dịch ngược Java/Smali/Manifest, nhánh 2 soi Native .so/Resources/Strings) rồi tổng hợp và đóng gói kết quả.]`
     : '';
   const isCodeAuditTask = /(quét bug|quét lỗi|tìm bug|tìm lỗi|kiểm tra lỗi|rà soát lỗi|audit|review code|security scan|lỗ hổng)/i.test(USER_PROMPT);
   const auditHint = isCodeAuditTask
-    ? '\n[Quy trình Audit Mã nguồn Chuyên sâu: Bước 1 chạy `semgrep --config auto .`, `gitleaks detect --no-git -s .`, `ruff check` / `node --check` và `repomix`. Bước 2 dùng `run_subagents_parallel` chia 3–4 nhánh song song (Security/Auth, Logic/Race Condition, Frontend/UI, Config/CI) để soi chéo toàn bộ dự án. Bước 3 xuất báo cáo chi tiết theo file:line và vá + test lại nếu được yêu cầu.]'
+    ? `\n[Quy trình Audit Mã nguồn Chuyên sâu: Bước 1 chạy \`semgrep --config auto .\`, \`gitleaks detect --no-git -s .\`, \`ruff check\` / \`node --check\` và \`repomix\`. Bước 2 dùng \`${toolNames.subagents}\` chia 3–4 nhánh song song (Security/Auth, Logic/Race Condition, Frontend/UI, Config/CI) để soi chéo toàn bộ dự án. Bước 3 xuất báo cáo chi tiết theo file:line và vá + test lại nếu được yêu cầu.]`
     : '';
-  const searchFirstHint = '\n[Nguyên tắc tra cứu: Trước khi code, patch hoặc kết luận về thư viện/API/lỗi/packer/phiên bản lạ mà không chắc chắn 100%, BẮT BUỘC ưu tiên gọi `web_search` / `fetch_url` kiểm chứng tài liệu thật trước — tuyệt đối không làm bừa hay đoán mò.]';
+  const searchFirstHint = `\n[Nguyên tắc tra cứu: Trước khi code, patch hoặc kết luận về thư viện/API/lỗi/packer/phiên bản lạ mà không chắc chắn 100%, BẮT BUỘC ưu tiên gọi \`${toolNames.web}\` kiểm chứng tài liệu thật trước — tuyệt đối không làm bừa hay đoán mò.]`;
+  const patchIntentHint = isPatchIntent
+    ? `\n[CHẾ ĐỘ CRACK/PATCH BẮT BUỘC: Không dừng sau khi dịch ngược/dump. Phải tìm đúng điểm kiểm tra (license/key/VIP/IAP/signature), patch thật vào .so/.dex/.smali/binary/source, đóng gói & ký lại (apksigner/zipalign), verify (\`apksigner verify\`, \`crai-emu test <patched.apk> emu_test.png\`) rồi gửi binary thành phẩm + PATCH_REPORT.md + .zip qua ${toolNames.send}. Nếu bị chặn repack, vẫn gửi component/script đã patch + report + zip và nêu rõ blocker.]`
+    : '';
+  const sourceIntentHint = isSourceIntent
+    ? `\n[CHẾ ĐỘ SOURCE/DECOMPILE BẮT BUỘC: Phải gửi file source thật qua ${toolNames.send} (zip \`<basename>-source.zip\` chứa code_*.java/smali/decompiled/resources/manifest hoặc gửi trực tiếp file code) kèm report ngắn. Trả lời văn bản suông hoặc chỉ report.txt là THẤT BẠI.]`
+    : '';
   const userTask = downloadedFiles.length > 1
-    ? `Các tệp đã tải sẵn trong workspace:\n${downloadedFiles.map((f) => `- \`${f.name}\` (${f.size} bytes)`).join('\n')}${priorMemoryBlock}\nYêu cầu của người dùng: ${USER_PROMPT}${parallelHint}${auditHint}${searchFirstHint}`
+    ? `Các tệp đã tải sẵn trong workspace:\n${downloadedFiles.map((f) => `- \`${f.name}\` (${f.size} bytes)`).join('\n')}${priorMemoryBlock}\nYêu cầu của người dùng: ${USER_PROMPT}${parallelHint}${auditHint}${searchFirstHint}${patchIntentHint}${sourceIntentHint}`
     : (fileInfo
-      ? `File đã tải sẵn trong workspace: \`${fileInfo.name}\` (${fileInfo.size} bytes).${priorMemoryBlock}\nYêu cầu của người dùng: ${USER_PROMPT}${parallelHint}${auditHint}${searchFirstHint}`
-      : `${priorMemoryBlock}${USER_PROMPT}${auditHint}${searchFirstHint}`);
+      ? `File đã tải sẵn trong workspace: \`${fileInfo.name}\` (${fileInfo.size} bytes).${priorMemoryBlock}\nYêu cầu của người dùng: ${USER_PROMPT}${parallelHint}${auditHint}${searchFirstHint}${patchIntentHint}${sourceIntentHint}`
+      : `${priorMemoryBlock}${USER_PROMPT}${auditHint}${searchFirstHint}${patchIntentHint}${sourceIntentHint}`);
 
   const messages = [
     { role: 'system', content: systemPrompt },
@@ -1531,15 +1603,25 @@ async function runTask(warmRound = 0) {
   const isWebUiTask = /(tạo web|làm web|dựng web|viết web|build web|website|trang web|landing page|dashboard|frontend|giao diện|web app|webapp|playwright)/i.test(USER_PROMPT);
   const isCreateBuildTask = isWebUiTask || /(tạo bộ|viết bộ|tạo skill|bộ skill|tạo project|dựng project|viết tool|đóng gói|nén zip|xuất zip|tạo zip|build|tạo gói|create.*tool|create.*skill|build.*project|package.*zip)/i.test(USER_PROMPT);
   const expectsDeliverable = (downloadedFiles.length > 0 || isCreateBuildTask)
-    && (isWebUiTask || /(dịch ngược|decompile|source|patch|sửa|viết|tạo|build|đóng gói|zip|extract|bung|xuất|gửi|file|code|script|decode|unpack|repack|crack|bypass|skill|tool|project)/i.test(USER_PROMPT));
-  const STRICT_BUNDLE_TASK_RE = /(dịch ngược|decompile|full source|mã nguồn|bung|\b(?:source|reverse|unpack|extract|repack|rebuild|patch|crack|apk|apks|xapk|exe|dll|elf|il2cpp)\b)/i;
-  const FINAL_DELIVERABLE_RE = /\.(zip|7z|tar|gz|apk|apks|xapk|exe|dll|msi)$/i;
+    && (isWebUiTask || isPatchIntent || isSourceIntent || /(\bcr\b|dịch ngược|decompile|source|patch|sửa|viết|tạo|build|đóng gói|zip|extract|bung|xuất|gửi|file|code|script|decode|unpack|repack|crack|bypass|skill|tool|project)/i.test(USER_PROMPT));
+  const STRICT_BUNDLE_TASK_RE = /(\bcr\b|\bcrack(?:ed|ing)?\b|\bbypass\b|\bpatch(?:ed|ing)?\b|\bmod(?:ded|ding)?\b|\bunlock(?:ed|ing)?\b|\bkeygen\b|dịch ngược|decompile|full source|mã nguồn|bung|\b(?:source|reverse|unpack|extract|repack|rebuild|apk|apks|xapk|exe|dll|elf|il2cpp)\b)/i;
+  const FINAL_DELIVERABLE_RE = /\.(zip|7z|tar|gz|tgz|apk|apks|xapk|exe|dll|msi)$/i;
+  const PATCHED_BINARY_RE = /\.(apk|apks|xapk|exe|dll|so|dex|msi|bin|ipa|jar)$/i;
   const LOOSE_CODE_RE = /\.(so|dex|jar|py|lua|js|ts|mjs|c|cpp|cs|dart|json)$/i;
-  const isBundleRequiredTask = isCreateBuildTask || STRICT_BUNDLE_TASK_RE.test(USER_PROMPT);
-  const hasSubmittedDeliverable = () => sentFileNames.some((n) => {
-    const s = String(n || '');
-    return FINAL_DELIVERABLE_RE.test(s) || (!isBundleRequiredTask && LOOSE_CODE_RE.test(s));
-  });
+  const CODE_SOURCE_RE = /\.(java|kt|kts|smali|xml|cs|xaml|dart|swift|m|h|cc|cpp|hpp|py|js|ts|tsx|go|rs|php|rb|lua|json)$/i;
+  const isBundleRequiredTask = isCreateBuildTask || isPatchIntent || isSourceIntent || STRICT_BUNDLE_TASK_RE.test(USER_PROMPT);
+  const hasSubmittedDeliverable = () => {
+    const names = sentFileNames.map((n) => String(n || ''));
+    if (isPatchIntent) {
+      return names.some((n) => PATCHED_BINARY_RE.test(n)
+        || (/\.zip$/i.test(n) && !/(?:decompiled|decompile|source|dump)/i.test(n)));
+    }
+    if (names.some((n) => FINAL_DELIVERABLE_RE.test(n))) return true;
+    if (isSourceIntent) {
+      return names.some((n) => CODE_SOURCE_RE.test(n) && !/^(?:report|PATCH_REPORT)/i.test(n));
+    }
+    return names.some((n) => LOOSE_CODE_RE.test(n) || (!isBundleRequiredTask && CODE_SOURCE_RE.test(n)));
+  };
   let nudgedDeliverable = false;
   let qaRound = 0;
   const MAX_QA_ROUNDS = 2;
@@ -1549,8 +1631,344 @@ async function runTask(warmRound = 0) {
   let finalReply = '';
   let timeBudgetHit = false;
   let completedNormally = false;
-  await logEvent('start', { fileCount: downloadedFiles.length, relayRound: RELAY_ROUND });
-  for (let step = 1; step <= MAX_STEPS; step++) {
+  await logEvent('start', { fileCount: downloadedFiles.length, relayRound: RELAY_ROUND, engine: ENGINE });
+  let dshToolEvidence = [];
+  let dshSessionId = '';
+  let dshStderrTail = '';
+  let dshExit = null;
+  let dshCtx = null;
+  const applyDshResult = async (res, { resumed = false, overwriteReply = true } = {}) => {
+    if (!res) return;
+    dshExit = res;
+    dshSessionId = res.sessionId || dshSessionId;
+    dshStderrTail = res.stderrTail || dshStderrTail;
+    stepCount += res.toolCalls?.length || 0;
+    if (dshCtx) {
+      await dshCtx.consumeSentLog();
+      await dshCtx.consumeTodoFile();
+    }
+    for (const tc of res.toolCalls || []) {
+      const tr = (res.toolResults || []).find((r) => r.callId === tc.callId);
+      dshToolEvidence.push(`[${tc.tool}] ${JSON.stringify(tc.input || {}).slice(0, 300)} -> ${String(tr?.result || '').slice(0, 500)}`);
+    }
+    if (dshToolEvidence.length > 80) dshToolEvidence = dshToolEvidence.slice(-80);
+    if (res.todos) {
+      const items = Array.isArray(res.todos) ? res.todos : [];
+      hasPendingTodos = items.some((i) => i?.status !== 'completed');
+    }
+    if (res.timedOut) timeBudgetHit = true;
+    if (overwriteReply) finalReply = res.finalReply || '';
+    else if (res.finalReply) finalReply = res.finalReply;
+    completedNormally = !!res.completed;
+    await logEvent('dsh_turn', {
+      ok: res.ok, completed: res.completed, exitCode: res.exitCode,
+      timedOut: res.timedOut, tools: res.toolCalls?.length || 0,
+      sessionId: dshSessionId, ...(resumed ? { resumed: true } : {}),
+    });
+  };
+
+  if (USE_DSH) {
+    await updateStatus('⚙️ Khởi chạy dsh agent...', true);
+    try {
+      const dshBin = await findDshBin();
+      if (!dshBin) throw new Error('dsh CLI not found (install @deepseek-ai/dsh)');
+      const dshHome = process.env.CRAI_DSH_HOME && process.env.CRAI_DSH_HOME.trim()
+        ? resolve(process.env.CRAI_DSH_HOME.trim())
+        : join(RUNNER_PRIV_DIR, 'dsh-home');
+      const sentLogPath = join(RUNNER_PRIV_DIR, 'tg-sent.jsonl');
+      const todoFilePath = join(RUNNER_PRIV_DIR, 'tg-todo.json');
+      const dshSessionFile = join(RUNNER_PRIV_DIR, 'dsh-session.txt');
+      try { await writeFile(sentLogPath, '', 'utf8'); } catch {}
+      try { await writeFile(todoFilePath, '[]', 'utf8'); } catch {}
+      await writeDshHome(dshHome, {
+        apiBase: API_BASE,
+        model: MODEL,
+        skillsDir: existsSync(DSH_SKILLS_DIR) ? DSH_SKILLS_DIR : '',
+        mcpServerPath: DSH_MCP_SERVER_PATH,
+        contextWindow: Number(process.env.CRAI_DSH_CONTEXT_WINDOW || 256000),
+        maxTokens: Number(process.env.CRAI_DSH_MAX_TOKENS || 32768),
+        agentsMd: buildDshAgentsMd({ workDir: WORK_DIR, isWin: IS_WIN, langName: LANG_NAME }),
+      });
+      const dshToolEnv = IS_WIN
+        ? {
+            PATH: `C:\\re-tools\\venv\\Scripts;C:\\re-tools\\bin;C:\\re-tools\\dotnet-tools;C:\\Program Files\\Git\\usr\\bin;C:\\Program Files\\Git\\bin;C:\\Program Files\\dotnet;${process.env.SystemRoot || 'C:\\Windows'}\\System32;${process.env.SystemRoot || 'C:\\Windows'};${process.env.SystemRoot || 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0;E:\\Dev\\packages\\npm-global;${process.env.PATH ? ';' + process.env.PATH : ''}`,
+            HOME: WORK_DIR,
+            USERPROFILE: WORK_DIR,
+            TEMP: WORK_DIR,
+            TMP: WORK_DIR,
+            DOTNET_CLI_TELEMETRY_OPTOUT: '1',
+            GIT_TERMINAL_PROMPT: '0',
+            PIP_NO_INPUT: '1',
+            CI: 'true',
+            LANG: 'C.UTF-8',
+          }
+        : {
+            PATH: `/tmp/pw-tools/node_modules/.bin:/tmp/re-tools/venv/bin:/tmp/re-tools/bin:/tmp/re-tools/dotnet-tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+            NODE_PATH: '/tmp/pw-tools/node_modules',
+            DATA_PYTHON: '/tmp/pw-tools/data-venv/bin/python',
+            PLAYWRIGHT_BROWSERS_PATH: '/tmp/pw-tools/ms-playwright',
+            ANDROID_HOME: process.env.ANDROID_HOME || '/usr/local/lib/android/sdk',
+            ANDROID_AVD_HOME: '/tmp/crai-sandbox-work/.avd',
+            ANDROID_JAR: '/tmp/re-tools/android/android.jar',
+            DOTNET_CLI_TELEMETRY_OPTOUT: '1',
+            DEBIAN_FRONTEND: 'noninteractive',
+            GIT_TERMINAL_PROMPT: '0',
+            PIP_NO_INPUT: '1',
+            CI: 'true',
+            HOME: WORK_DIR,
+            LANG: 'C.UTF-8',
+          };
+      const dshEnv = {
+        ...process.env,
+        ...dshToolEnv,
+        DSH_HOME: dshHome,
+        DSH_PERMISSION_MODE: DSH_PERMISSION_MODE,
+        DSH_TELEMETRY_DISABLED: '1',
+        CRAI_API_KEY: API_KEY,
+        CRAI_API_BASE: API_BASE,
+        CRAI_MODEL: MODEL,
+        TG_BOT_TOKEN: BOT_TOKEN,
+        TG_CHAT_ID: CHAT_ID,
+        TG_STATUS_MSG_ID: String(STATUS_MSG_ID || ''),
+        TG_PROXY_BASE,
+        CRAI_WORK_DIR: WORK_DIR,
+        CRAI_TG_SENT_LOG: sentLogPath,
+        CRAI_TODO_FILE: todoFilePath,
+      };
+      let lastStatusAt = 0;
+      const pushStatus = async (line) => {
+        const now = Date.now();
+        if (now - lastStatusAt < 1500) return;
+        lastStatusAt = now;
+        await updateStatus(line);
+      };
+      const consumeSentLog = async () => {
+        try {
+          const raw = await readFile(sentLogPath, 'utf8');
+          const lines = raw.split(/\r?\n/).filter(Boolean);
+          for (const line of lines) {
+            let e;
+            try { e = JSON.parse(line); } catch { continue; }
+            if (!e?.fileName || sentFileNames.includes(e.fileName)) continue;
+            const fn = String(e.fileName);
+            const rel = e.relPath ? String(e.relPath) : fn;
+            if (!/\.(png|jpe?g|webp)$/i.test(fn)) filesSent++;
+            sentFileNames.push(fn);
+            sentFilePaths.push(rel);
+            if (e.fileId && fn !== 'report.txt' && !/\.(png|jpe?g|webp)$/i.test(fn)) {
+              sentDeliverables.push({ fileId: String(e.fileId), fileName: fn, fileSize: Number(e.fileSize || 0) });
+            }
+          }
+          if (existsSync(sentLogPath)) await writeFile(sentLogPath, '', 'utf8').catch(() => {});
+        } catch {}
+      };
+      const consumeTodoFile = async () => {
+        try {
+          const raw = await readFile(todoFilePath, 'utf8');
+          if (!raw.trim()) return;
+          const items = JSON.parse(raw);
+          if (!Array.isArray(items)) return;
+          const done = items.filter((i) => i?.status === 'completed').length;
+          const active = items.find((i) => i?.status === 'in_progress') || items.find((i) => i?.status === 'pending');
+          const activeTitle = active?.content ? safeProgressText(active.content, '') : '';
+          hasPendingTodos = items.some((i) => i?.status !== 'completed');
+          todoSummaryLine = items.length ? `📋 ${done}/${items.length}${activeTitle ? ` · ${activeTitle.slice(0, 60)}` : ' · Hoàn tất'}` : '';
+        } catch {}
+      };
+      const onDshEvent = (ev) => {
+        if (!ev || typeof ev !== 'object') return;
+        if (ev.type === 'tool_call') {
+          const tool = String(ev.tool || '');
+          if (/todo_write$/i.test(tool) && Array.isArray(ev.input?.todos)) {
+            const items = ev.input.todos;
+            const done = items.filter((i) => i?.status === 'completed').length;
+            const active = items.find((i) => i?.status === 'in_progress') || items.find((i) => i?.status === 'pending');
+            const activeTitle = active?.content ? safeProgressText(active.content, '') : '';
+            hasPendingTodos = items.some((i) => i?.status !== 'completed');
+            todoSummaryLine = items.length ? `📋 ${done}/${items.length}${activeTitle ? ` · ${activeTitle.slice(0, 60)}` : ' · Hoàn tất'}` : '';
+            if (todoSummaryLine) updateStatus(todoSummaryLine, true).catch(() => {});
+            return;
+          }
+          if (/mcp__tg__send_file$/i.test(tool)) {
+            const fn = basename(String(ev.input?.path || 'file'));
+            updateStatus(`📤 Đang gửi ${fn}...`, true).catch(() => {});
+            return;
+          }
+          const desc = ev.input?.description || ev.input?.file_path || ev.input?.path || ev.input?.pattern || '';
+          const label = tool === 'bash' || tool === 'pwsh' ? safeProgressText(desc, 'Đang chạy lệnh...') : safeProgressText(`${tool} ${desc}`, `Đang dùng ${tool}...`);
+          pushStatus(`⚙️ ${label}`).catch(() => {});
+          logEvent('dsh_tool', { tool, step: ++stepCount }).catch(() => {});
+        } else if (ev.type === 'text') {
+          const t = String(ev.text || '').replace(/\s+/g, ' ').trim();
+          if (t.length > 20) pushStatus(`💬 ${safeProgressText(t.slice(0, 100), 'Đang phân tích...')}`).catch(() => {});
+        }
+      };
+      const buildPrompt = (text) => `${text}\n\n[Quan trọng: Mọi file làm việc nằm trong workspace hiện tại; dùng đường dẫn tương đối khi gọi mcp__tg__send_file. Kết thúc bằng báo cáo ngắn gọn bằng ${LANG_NAME}.]`;
+      const remainingMs = () => Math.max(30_000, Math.min(RELAY_TIME_BUDGET_MS - (Date.now() - taskStartedAt), VM_MAX_LIFE_MS - (Date.now() - RUNNER_STARTED_AT), 4_200_000));
+      dshCtx = {
+        dshBin, dshHome, dshEnv, dshSessionFile, consumeSentLog, consumeTodoFile, buildPrompt, remainingMs, onDshEvent,
+        runFollowup: async (promptText, opts = {}) => {
+          const r = await runDshTask({
+            dshBin, dshHome, cwd: WORK_DIR, prompt: buildPrompt(promptText), env: dshEnv,
+            sessionFile: dshSessionFile, permissionMode: DSH_PERMISSION_MODE, timeoutMs: remainingMs(), onEvent: onDshEvent,
+          });
+          await applyDshResult(r, opts);
+          return r;
+        },
+      };
+      const dshRes = await dshCtx.runFollowup(userTask, { overwriteReply: true });
+      if (!dshRes.completed) {
+        const errTxt = (dshRes.errors || []).join('; ') || dshRes.finalReason?.error?.message || dshStderrTail.slice(-500);
+        console.error('[runner] dsh turn did not complete:', String(errTxt).slice(0, 500).replace(/Bearer\s+\S+/gi, 'Bearer [redacted]'));
+        // One resume nudge if the agent stopped early or hit step/loop/paused reason
+        if (!dshRes.timedOut && dshRes.sessionId && (dshRes.exitCode === 0 || /completed|step|max|loop|turn|interrupt/i.test(String(dshRes.finalReason?.kind || '')))) {
+          const nudge = 'Continue the user task from where you stopped. Do not repeat completed steps. If finished, send any missing deliverables via mcp__tg__send_file and give the final concise report.';
+          await dshCtx.runFollowup(nudge, { resumed: true, overwriteReply: false });
+        }
+      }
+      if (!finalReply && dshExit?.finalReason?.error?.message) {
+        finalReply = `Không thể hoàn tất tác vụ với dsh agent (${String(dshExit.finalReason.error.message).slice(0, 400)}).`;
+      }
+    } catch (e) {
+      console.error('[runner] dsh engine error:', String(e?.message || e).slice(0, 500));
+      await logEvent('dsh_error', { error: String(e?.message || e).slice(0, 300) });
+      if (!finalReply) finalReply = 'Không thể khởi chạy dsh agent trong môi trường này. Vui lòng thử lại.';
+      timeBudgetHit = true;
+    }
+  }
+
+  // dsh mode: hard deliverable gate + independent QA judge loop (resumes the same dsh session)
+  if (USE_DSH && dshCtx && dshSessionId) {
+    const withinBudget = () => Date.now() - taskStartedAt < RELAY_TIME_BUDGET_MS - 60_000
+      && Date.now() - RUNNER_STARTED_AT < VM_MAX_LIFE_MS - 60_000;
+    const buildDeliverableNudge = (missingWebShots, sentImagesCount) => (missingWebShots
+      ? `You have sent ${sentImagesCount}/2 required Web UI verification screenshots! Before finishing: 1) Start your dev server in background via bash/pwsh with run_in_background=true, 2) Run a real Playwright script (NODE_PATH=/tmp/pw-tools/node_modules) testing BOTH PC (1280x800) and Mobile (390x844) viewports — assert zero console.error/pageerror/HTTP>=400, non-empty rendered UI (document.body.innerText.trim().length > 30), zero horizontal overflow (document.documentElement.scrollWidth <= window.innerWidth), click core flows, and capture ui-pc.png + ui-mobile.png (>10KB each), 3) Fix any UI/layout/JS bugs found and re-capture, 4) Upload ui-pc.png, ui-mobile.png, and the clean source .zip (excluding node_modules) via mcp__tg__send_file.`
+      : isPatchIntent
+        ? 'You have NOT sent a patched deliverable yet! Do not stop at dump/decompile/analysis. Continue now: locate the decision point, apply the real patch, rebuild/repack/zipalign/sign (for APK), run real verification (apksigner verify; for APK run crai-emu test <patched.apk> emu_test.png, check logcat no crash, send realtime crai-emu snap screenshots via mcp__tg__send_file), then upload the standalone patched .apk/.exe/binary AND PATCH_REPORT.md AND a .zip with patch scripts/source via mcp__tg__send_file. Finish with a concise summary of exact verification results.'
+        : isSourceIntent
+          ? 'You have NOT sent the requested source files yet! Do not reply with text only. Package the full decompiled source/asm (code_*.java, smali, decompiled/, resources, manifest) into <basename>-source.zip (or send the code/smali/decompiled files directly via mcp__tg__send_file) together with a concise report, verify the zip is non-empty, then finish with a concise summary.'
+          : 'You have NOT sent a complete deliverable bundle yet! Before finishing: 1) Run a real verification test — for any patched/rebuilt .apk, you MUST run crai-emu test <patched.apk> emu_test.png (adb install + launch + logcat crash check + screenshot); for other builds run bash demo/verify.sh / python3 -m py_compile / apksigner verify, 2) For reverse/decompile/full-source/build tasks a single loose .py/.json/.js/.so does NOT count — upload the required .zip source/artifact bundle (or standalone finished .apk/.exe/.dll/.msi) directly via mcp__tg__send_file, and 3) Give your final concise summary with the exact verification result.');
+    for (let cycle = 0; cycle < 4; cycle++) {
+      if (timeBudgetHit || !withinBudget()) break;
+      let didFollowup = false;
+      const sentImagesCount = sentFileNames.filter((n) => /\.(png|jpe?g|webp)$/i.test(String(n || ''))).length;
+      const missingWebShots = isWebUiTask && sentImagesCount < 2;
+      if (((expectsDeliverable && !hasSubmittedDeliverable()) || missingWebShots) && !nudgedDeliverable) {
+        nudgedDeliverable = true;
+        finalReply = '';
+        await updateStatus('📦 Agent chưa gửi đủ thành phẩm — đang nhắc bổ sung...', true);
+        await dshCtx.runFollowup(buildDeliverableNudge(missingWebShots, sentImagesCount), { resumed: true, overwriteReply: false });
+        didFollowup = true;
+        if (timeBudgetHit) break;
+        continue;
+      }
+      if ((expectsDeliverable || isWebUiTask || downloadedFiles.length > 0) && qaRound < MAX_QA_ROUNDS) {
+        qaRound++;
+        await updateStatus(`🔍 QA Độc lập đang kiểm định chất lượng (vòng ${qaRound}/${MAX_QA_ROUNDS})...`, true);
+        let wsFiles = '';
+        try {
+          const entries = await readdir(WORK_DIR, { withFileTypes: true });
+          const lines = [];
+          for (const e of entries.slice(0, 60)) {
+            if (e.name === 'node_modules' || e.name === '.git') continue;
+            if (e.isFile()) {
+              const st = await stat(join(WORK_DIR, e.name)).catch(() => null);
+              lines.push(`${e.name} (${st ? st.size : '?'} bytes)`);
+            } else if (e.isDirectory()) {
+              const sub = await readdir(join(WORK_DIR, e.name)).catch(() => []);
+              lines.push(`${e.name}/ (${sub.length} items: ${sub.slice(0, 8).join(', ')})`);
+            }
+          }
+          wsFiles = lines.join('\n');
+        } catch {}
+        const toolEvidence = dshToolEvidence.slice(-18).join('\n---\n').slice(0, 8000);
+        let deepChecks = '';
+        try {
+          const chkParts = [];
+          for (let i = 0; i < sentFileNames.length; i++) {
+            const fn = sentFileNames[i];
+            const rel = sentFilePaths[i] || basename(String(fn || ''));
+            let fp;
+            try { fp = safeWorkPath(rel); } catch { fp = join(WORK_DIR, basename(String(fn || ''))); }
+            if (!existsSync(fp)) continue;
+            if (/\.zip$/i.test(fn)) {
+              const pyList = await execFileAsync(IS_WIN ? 'python' : 'python3', [
+                '-c',
+                'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); infos=[i for i in z.infolist() if not i.is_dir()]; print(f"{len(infos)} files, {sum(i.file_size for i in infos)}B"); [print(f"  {i.filename} ({i.file_size}B)") for i in infos[:50]]',
+                fp,
+              ], { timeout: 10_000 }).catch(() => null);
+              if (pyList?.stdout) chkParts.push(`ZIP_INSPECT(${fn}):\n${pyList.stdout.trim()}`);
+            } else if (/\.(png|jpe?g|webp)$/i.test(fn)) {
+              const st = await stat(fp).catch(() => null);
+              if (st) chkParts.push(`IMAGE_CHECK(${fn}): ${st.size} bytes${st.size < 10_000 ? ' [SUSPICIOUS_SMALL_OR_BLANK]' : ' [OK]'}`);
+            }
+          }
+          if (!IS_WIN) {
+            const ruffOut = await execFileAsync('ruff', ['check', '--select', 'E9,F63,F7,F82', '--exclude', 'pylibs,node_modules,.git,venv', WORK_DIR], { timeout: 10_000 }).catch((e) => e);
+            const rTxt = String(ruffOut?.stdout || '').trim();
+            if (rTxt) chkParts.push(`RUFF_PYTHON_ERRORS:\n${rTxt.slice(0, 1500)}`);
+          }
+          deepChecks = chkParts.join('\n\n');
+        } catch {}
+        let parsedQa = null;
+        let qaErr = '';
+        try {
+          const qaRes = await callLlm([
+            {
+              role: 'system',
+              content: [
+                'You are a strict, independent Senior QA & Reverse-Engineering/Full-Stack Reviewer.',
+                'Verify whether the agent ACTUALLY completed every aspect of the user request with real execution proof:',
+                '1. Reverse Engineering / Crack / Patch (APK/EXE/Lua/ELF): Check ZIP_INSPECT — were all relevant decompiled/decoded source files & patched binaries actually inside the delivered .zip (not empty/missing)? Sending ONLY report.txt/.md without a real .zip/source/artifact bundle MUST FAIL! If the user asked to crack/patch/mod/unlock/bypass (cr/crack/patch/bypass/mod/unlock/vá/bẻ khóa/mở khóa), stopping at dump/analysis (dump.cs/jadx) WITHOUT actually patching, rebuilding, signing, running apksigner verify + crai-emu test, and sending the patched binary MUST FAIL! If the user asked in Vietnamese or English to decompile/dump source/get source, the delivered zip MUST contain real source/code files (code_*.java, smali, decompiled/) plus report — text-only or report-only MUST FAIL!',
+                '2. Web / UI / Game: Were server startup, HTTP 200, non-blank UI (innerText.length > 30), zero console/pageerror, zero horizontal overflow on BOTH PC (1280x800) and Mobile (390x844), semgrep/gitleaks, and BOTH ui-pc.png + ui-mobile.png (>10KB, not [SUSPICIOUS_SMALL_OR_BLANK]) + source .zip sent?',
+                '3. Android App / Data / Scripts / EXE: Were scripts/apps actually executed/compiled/tested without errors (check RUFF_PYTHON_ERRORS is empty), and output files (.apk/.exe/.xlsx/.pdf/.png) verified non-empty and sent?',
+                '4. Honesty: Does the draft report match real observed evidence with NO fabricated or missing core features?',
+                'Output ONLY raw JSON (no markdown): {"verdict":"PASS","issues":[]} OR {"verdict":"FAIL","issues":["concrete actionable defect 1", ...]}',
+              ].join('\n'),
+            },
+            {
+              role: 'user',
+              content: [
+                `USER_REQUEST: ${USER_PROMPT}`,
+                `INPUT_FILES: ${downloadedFiles.map((f) => `${f.name} (${f.size}B)`).join(', ') || 'none'}`,
+                `SENT_DELIVERABLES (${filesSent}): ${sentFileNames.join(', ') || 'NONE'}`,
+                `WORKSPACE_FILES:\n${wsFiles || '(empty)'}`,
+                deepChecks ? `DEEP_AUTOMATED_CHECKS:\n${deepChecks}` : '',
+                `RECENT_TOOL_EVIDENCE:\n${toolEvidence || '(none)'}`,
+                `AGENT_DRAFT_REPORT:\n${(finalReply || '').slice(0, 2500)}`,
+              ].filter(Boolean).join('\n\n'),
+            },
+          ], false);
+          const rawQa = (qaRes?.choices?.[0]?.message?.content || '').trim();
+          parsedQa = parseQaVerdict(rawQa);
+          if (!parsedQa) qaErr = `invalid or unparseable QA JSON: ${rawQa.slice(0, 160) || '(empty)'}`;
+        } catch (err) {
+          qaErr = String(err?.message || err);
+        }
+        if (!parsedQa) {
+          await logEvent('qa_parse_error', { qaRound, engine: 'dsh', error: qaErr.slice(0, 300) });
+          parsedQa = {
+            verdict: 'FAIL',
+            issues: [`Independent QA judge could not produce a valid PASS/FAIL verdict (${qaErr}). Re-verify the actual deliverables and re-send any missing/updated files before concluding.`],
+          };
+        }
+        if (parsedQa.verdict === 'FAIL') {
+          const qaIssues = parsedQa.issues.length
+            ? parsedQa.issues
+            : ['Independent QA marked the result FAIL without details — re-verify that the required deliverables were actually produced and sent.'];
+          finalReply = '';
+          await dshCtx.runFollowup(`INDEPENDENT QA REVIEW FAILED (Round ${qaRound}/${MAX_QA_ROUNDS}). Fix ALL issues below, re-run real verification tests, upload any missing/updated files or screenshots via mcp__tg__send_file, and then summarize:\n- ${qaIssues.slice(0, 6).join('\n- ')}`, { resumed: true, overwriteReply: false });
+          didFollowup = true;
+          if (timeBudgetHit) break;
+          continue;
+        }
+        break;
+      }
+      if (!didFollowup) break;
+    }
+  }
+
+  for (let step = 1; USE_DSH ? false : step <= MAX_STEPS; step++) {
     if (Date.now() - taskStartedAt >= RELAY_TIME_BUDGET_MS || Date.now() - RUNNER_STARTED_AT >= VM_MAX_LIFE_MS) {
       timeBudgetHit = true;
       break;
@@ -1623,7 +2041,11 @@ async function runTask(warmRound = 0) {
           role: 'user',
           content: missingWebShots
             ? `You have sent ${sentImagesCount}/2 required Web UI verification screenshots! Before finishing: 1) Start your dev server with \`job_start\`, 2) Run a real Playwright script (\`NODE_PATH=/tmp/pw-tools/node_modules\`) testing BOTH PC (\`1280x800\`) and Mobile (\`390x844\`) viewports — assert zero \`console.error\`/\`pageerror\`/HTTP>=400, non-empty rendered UI (\`document.body.innerText.trim().length > 30\`), zero horizontal overflow (\`document.documentElement.scrollWidth <= window.innerWidth\`), click core flows, and capture \`ui-pc.png\` + \`ui-mobile.png\` (>10KB each), 3) Fix any UI/layout/JS bugs found and re-capture, 4) Upload \`ui-pc.png\`, \`ui-mobile.png\`, and the clean source \`.zip\` (excluding \`node_modules\`) via \`send_file\`.`
-            : 'You have NOT sent a complete deliverable bundle yet! Before finishing: 1) Run a real verification test — for any patched/rebuilt `.apk`, you MUST run `crai-emu test <patched.apk> emu_test.png` (adb install + launch + logcat crash check + screenshot); for other builds run `bash demo/verify.sh` / `python3 -m py_compile` / `apksigner verify`, 2) For reverse/decompile/full-source/build tasks a single loose `.py/.json/.js/.so` does NOT count — upload the required `.zip` source/artifact bundle (or standalone finished `.apk`/`.exe`/`.dll`/`.msi`) directly via `send_file`, and 3) Give your final concise summary with the exact verification result.',
+            : isPatchIntent
+              ? 'You have NOT sent a patched deliverable yet! Do not stop at dump/decompile/analysis. Continue now: locate the decision point, apply the real patch, rebuild/repack/zipalign/sign (for APK), run real verification (`apksigner verify`; for APK run `crai-emu test <patched.apk> emu_test.png`, check logcat no crash, send realtime `crai-emu snap` screenshots via `send_file`), then upload the standalone patched `.apk`/`.exe`/binary AND `PATCH_REPORT.md` AND a `.zip` with patch scripts/source via `send_file`. Finish with a concise summary of exact verification results.'
+              : isSourceIntent
+                ? 'You have NOT sent the requested source files yet! Do not reply with text only. Package the full decompiled source/asm (code_*.java, smali, decompiled/, resources, manifest) into `<basename>-source.zip` (or send the code/smali/decompiled files directly via `send_file`) together with a concise report, verify the zip is non-empty, then finish with a concise summary.'
+                : 'You have NOT sent a complete deliverable bundle yet! Before finishing: 1) Run a real verification test — for any patched/rebuilt `.apk`, you MUST run `crai-emu test <patched.apk> emu_test.png` (adb install + launch + logcat crash check + screenshot); for other builds run `bash demo/verify.sh` / `python3 -m py_compile` / `apksigner verify`, 2) For reverse/decompile/full-source/build tasks a single loose `.py/.json/.js/.so` does NOT count — upload the required `.zip` source/artifact bundle (or standalone finished `.apk`/`.exe`/`.dll`/`.msi`) directly via `send_file`, and 3) Give your final concise summary with the exact verification result.',
         });
         continue;
       }
@@ -1691,7 +2113,7 @@ async function runTask(warmRound = 0) {
               content: [
                 'You are a strict, independent Senior QA & Reverse-Engineering/Full-Stack Reviewer.',
                 'Verify whether the agent ACTUALLY completed every aspect of the user request with real execution proof:',
-                '1. Reverse Engineering / Crack / Patch (APK/EXE/Lua/ELF): Check ZIP_INSPECT — were all relevant decompiled/decoded source files & patched binaries actually inside the delivered .zip (not empty/missing)? Sending ONLY report.txt/.md without a real .zip source/artifact bundle MUST FAIL! For patched/rebuilt APK, was `apksigner verify` AND `crai-emu test` (install + launch + no crash) actually run with proof?',
+                '1. Reverse Engineering / Crack / Patch (APK/EXE/Lua/ELF): Check ZIP_INSPECT — were all relevant decompiled/decoded source files & patched binaries actually inside the delivered .zip (not empty/missing)? Sending ONLY report.txt/.md without a real .zip/source/artifact bundle MUST FAIL! If the user asked to crack/patch/mod/unlock/bypass (`cr`/`crack`/`patch`/`bypass`/`mod`/`unlock`/`vá`/`bẻ khóa`/`mở khóa`), stopping at dump/analysis (`dump.cs`/`jadx`) WITHOUT actually patching, rebuilding, signing, running `apksigner verify` + `crai-emu test`, and sending the patched binary MUST FAIL! If the user asked in Vietnamese or English to decompile/dump source/get source (dịch ngược / dich nguoc / xem mã nguồn / dump source / export source / lấy source / xuất source / zip source / source code / mã nguồn), the delivered zip MUST contain real source/code files (code_*.java, smali, decompiled/) plus report — text-only or report-only MUST FAIL!',
                 '2. Web / UI / Game: Were server startup, HTTP 200, non-blank UI (`innerText.length > 30`), zero console/pageerror, zero horizontal overflow on BOTH PC (1280x800) and Mobile (390x844), semgrep/gitleaks, and BOTH `ui-pc.png` + `ui-mobile.png` (>10KB, not `[SUSPICIOUS_SMALL_OR_BLANK]`) + source `.zip` sent?',
                 '3. Android App / Data / Scripts / EXE: Were scripts/apps actually executed/compiled/tested without errors (check RUFF_PYTHON_ERRORS is empty), and output files (.apk/.exe/.xlsx/.pdf/.png) verified non-empty and sent?',
                 '4. Honesty: Does the draft report match real observed evidence with NO fabricated or missing core features?',
@@ -1871,20 +2293,44 @@ async function runTask(warmRound = 0) {
     } catch {}
   }
 
-  // If tool loop ended at MAX_STEPS without a final text answer, force 1 final
-  // synthesis call (without tools) so the user ALWAYS receives a complete report!
+  // If tool loop ended without a final text answer, force 1 final synthesis call
+  // (without tools) so the user ALWAYS receives a complete report!
   if (!finalReply) {
     await updateStatus('📝 Đang tổng hợp báo cáo kết quả chi tiết...', true);
-    messages.push({
-      role: 'user',
-      content: `Stop calling tools and write a SHORT, concise executive summary (bullet points, under 1200 chars) STRICTLY in ${LANG_NAME}: state what was found, the final result/deliverables produced, and key conclusions. No wall of text.`,
-    });
-    try {
-      const synth = await callLlm(messages, false);
-      const m = synth?.choices?.[0]?.message;
-      finalReply = typeof m?.content === 'string' ? m.content.trim() : '';
-    } catch (e) {
-      console.error('Could not prepare final response');
+    if (USE_DSH) {
+      try {
+        const synth = await callLlm([
+          {
+            role: 'system',
+            content: `You are a senior reverse-engineering & software engineering reporter. Write a SHORT, concise executive summary (bullet points, under 1200 chars) STRICTLY in ${LANG_NAME}: what was found, final result/deliverables produced, and key conclusions/limits. No wall of text, no fabricated claims.`,
+          },
+          {
+            role: 'user',
+            content: [
+              `USER_REQUEST: ${USER_PROMPT}`,
+              `WORKSPACE: ${WORK_DIR}`,
+              `SENT_DELIVERABLES (${filesSent}): ${sentFileNames.join(', ') || 'NONE'}`,
+              `RECENT_TOOL_EVIDENCE:\n${dshToolEvidence.slice(-18).join('\n').slice(0, 6000) || '(none)'}`,
+            ].join('\n'),
+          },
+        ], false);
+        const m = synth?.choices?.[0]?.message;
+        finalReply = typeof m?.content === 'string' ? m.content.trim() : '';
+      } catch (e) {
+        console.error('Could not prepare final response');
+      }
+    } else {
+      messages.push({
+        role: 'user',
+        content: `Stop calling tools and write a SHORT, concise executive summary (bullet points, under 1200 chars) STRICTLY in ${LANG_NAME}: state what was found, the final result/deliverables produced, and key conclusions. No wall of text.`,
+      });
+      try {
+        const synth = await callLlm(messages, false);
+        const m = synth?.choices?.[0]?.message;
+        finalReply = typeof m?.content === 'string' ? m.content.trim() : '';
+      } catch (e) {
+        console.error('Could not prepare final response');
+      }
     }
   }
 
@@ -1913,7 +2359,7 @@ async function runTask(warmRound = 0) {
         const finishedApk = produced.find((e) => /\.apk$/i.test(e) && !/(unsigned|unaligned|aligned|tmp|base|split_)/i.test(e))
           || produced.find((e) => /\.apk$/i.test(e));
         const prebuilt = finishedApk
-          || produced.find((e) => /(-result\.zip|decompiled.*\.zip|unpacked.*\.zip|\.(exe|dll|msi))$/i.test(e));
+          || produced.find((e) => /(-result\.zip|-source\.zip|decompiled.*\.zip|source.*\.zip|unpacked.*\.zip|\.(exe|dll|msi))$/i.test(e));
         if (prebuilt) {
           await updateStatus(`📤 Đang gửi ${prebuilt}...`, true);
           const r = await sendTelegramFile(prebuilt, `📦 Thành phẩm (${prebuilt})`);

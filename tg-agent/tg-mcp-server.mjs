@@ -1,0 +1,331 @@
+// CRAI Telegram MCP bridge for dsh (DeepSeek Harness) agent runtime.
+// Line-delimited JSON-RPC 2.0 over stdin/stdout; logs go to stderr only.
+// Exposes send_file / update_status / update_todo to the dsh agent inside the warm VM.
+
+import { open, lstat, stat, appendFile, readFile, mkdir, writeFile } from 'node:fs/promises';
+import { existsSync, realpathSync, lstatSync } from 'node:fs';
+import { resolve, basename, dirname, sep, relative } from 'node:path';
+import { randomBytes } from 'node:crypto';
+
+const IS_WIN = process.platform === 'win32';
+const WORK_DIR = resolve(process.env.CRAI_WORK_DIR || (IS_WIN ? 'C:\\crai-work' : '/tmp/crai-sandbox-work'));
+const TG_PROXY_BASE = (process.env.TG_PROXY_BASE || 'https://crai.dpdns.org/api/telegram').replace(/\/+$/, '');
+const BOT_TOKEN = process.env.TG_BOT_TOKEN || '';
+const CHAT_ID = process.env.TG_CHAT_ID || '';
+const STATUS_MSG_ID = Number(process.env.TG_STATUS_MSG_ID || 0);
+const SENT_LOG = (process.env.CRAI_TG_SENT_LOG || '').trim();
+const TODO_FILE = (process.env.CRAI_TODO_FILE || '').trim();
+const CHUNK_SIZE = 32 * 1024 * 1024;
+const PROTOCOL_VERSIONS = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05', '2024-10-07']);
+const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
+
+function safeWorkPath(p) {
+  const raw = String(p || '.').trim();
+  const canonRoot = existsSync(WORK_DIR) ? realpathSync(WORK_DIR) : resolve(WORK_DIR);
+  const normCmp = (s) => (IS_WIN ? s.toLowerCase() : s);
+  const rootPrefix = canonRoot.endsWith(sep) ? canonRoot : canonRoot + sep;
+  const workPrefix = WORK_DIR.endsWith(sep) ? WORK_DIR : WORK_DIR + sep;
+  const rawNorm = IS_WIN ? raw.replace(/\//g, '\\') : raw;
+  const rawCmp = normCmp(rawNorm);
+  const target = (
+    rawCmp === normCmp(WORK_DIR)
+    || rawCmp.startsWith(normCmp(workPrefix))
+    || rawCmp === normCmp(canonRoot)
+    || rawCmp.startsWith(normCmp(rootPrefix))
+  )
+    ? resolve(rawNorm)
+    : resolve(canonRoot, raw.replace(/^[/\\]+/, ''));
+  const targetCmp = normCmp(target);
+  const canonCmp = normCmp(canonRoot);
+  const rootPrefixCmp = normCmp(rootPrefix);
+  if (targetCmp !== canonCmp && !targetCmp.startsWith(rootPrefixCmp)) {
+    throw new Error('Path must stay inside workspace');
+  }
+  let cur = target;
+  while (true) {
+    let lst = null;
+    try { lst = lstatSync(cur); } catch {}
+    if (lst) {
+      if (lst.isSymbolicLink()) throw new Error('Symlinks are not allowed inside workspace tools');
+      const realCur = realpathSync(cur);
+      const realCmp = normCmp(realCur);
+      if (realCmp !== canonCmp && !realCmp.startsWith(rootPrefixCmp)) {
+        throw new Error('Resolved path escapes workspace');
+      }
+      return cur === target ? realCur : target;
+    }
+    const parent = dirname(cur);
+    if (parent === cur || normCmp(parent) === canonCmp) break;
+    cur = parent;
+  }
+  return target;
+}
+
+async function appendSent(entry) {
+  if (!SENT_LOG) return;
+  try { await appendFile(SENT_LOG, JSON.stringify(entry) + '\n', 'utf8'); } catch {}
+}
+
+async function tgRpc(method, body) {
+  if (!BOT_TOKEN) return { ok: false, error: 'missing bot token' };
+  try {
+    const r = await fetch(`${TG_PROXY_BASE}/rpc/${method}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${BOT_TOKEN}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(30_000),
+    });
+    return await r.json().catch(() => ({ ok: false }));
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+}
+
+async function sendFile(args) {
+  if (!BOT_TOKEN || !CHAT_ID) return { isError: true, text: 'Telegram delivery is not configured in this environment.' };
+  let abs;
+  try { abs = safeWorkPath(args?.path); }
+  catch (err) { return { isError: true, text: `Tool error: ${err?.message || String(err)}` }; }
+  let st;
+  try { st = await stat(abs); } catch { return { isError: true, text: `Tool error: file not found: ${args?.path}` }; }
+  if (!st.isFile() || st.size === 0) return { isError: true, text: 'No non-empty result file to send.' };
+  const fn = basename(abs);
+  const rel = relative(resolve(WORK_DIR), abs);
+  const relPath = rel && !rel.startsWith('..') ? rel.replace(/\\/g, '/') : fn;
+  const uid = randomBytes(12).toString('hex');
+  const fh = await open(abs, 'r');
+  try {
+    let offset = 0;
+    while (offset < st.size) {
+      const len = Math.min(CHUNK_SIZE, st.size - offset);
+      const buf = Buffer.alloc(len);
+      let filled = 0;
+      while (filled < len) {
+        const { bytesRead } = await fh.read(buf, filled, len - filled, offset + filled);
+        if (!bytesRead) return { isError: true, text: 'Result file changed before upload completed.' };
+        filled += bytesRead;
+      }
+      const cr = await fetch(`${TG_PROXY_BASE}/upload-chunk?id=${uid}`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${BOT_TOKEN}`,
+          'Content-Type': 'application/octet-stream',
+        },
+        body: buf,
+        signal: AbortSignal.timeout(180_000),
+      });
+      if (!cr.ok) return { isError: true, text: `Failed to upload file (HTTP ${cr.status}).` };
+      offset += len;
+    }
+  } catch (e) {
+    return { isError: true, text: `Upload failed: ${String(e?.message || e)}` };
+  } finally {
+    await fh.close().catch(() => {});
+  }
+  try {
+    const fr = await fetch(`${TG_PROXY_BASE}/upload-finish`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${BOT_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        id: uid,
+        chat_id: CHAT_ID,
+        filename: fn,
+        caption: String(args?.caption || '').slice(0, 1000),
+      }),
+      signal: AbortSignal.timeout(600_000),
+    });
+    const j = await fr.json().catch(() => ({ ok: false }));
+    const photoArr = Array.isArray(j?.result?.photo) ? j.result.photo : [];
+    const docId = j?.result?.document?.file_id || photoArr[photoArr.length - 1]?.file_id;
+    if (fr.ok && j?.ok === true && typeof docId === 'string' && docId.trim()) {
+      await appendSent({ fileId: docId, fileName: fn, fileSize: st.size, relPath, ts: Date.now() });
+      return { text: `Sent ${fn} (${st.size} bytes) to Telegram.` };
+    }
+    return { isError: true, text: `Failed to send file (HTTP ${fr.status}).` };
+  } catch (e) {
+    return { isError: true, text: `Send finish failed: ${String(e?.message || e)}` };
+  }
+}
+
+async function updateStatus(args) {
+  if (!BOT_TOKEN || !CHAT_ID || !STATUS_MSG_ID) return { isError: true, text: 'Status message not configured.' };
+  const text = String(args?.text || '').trim();
+  if (!text) return { isError: true, text: 'Empty status text.' };
+  const r = await tgRpc('editMessageText', {
+    chat_id: CHAT_ID,
+    message_id: STATUS_MSG_ID,
+    text: text.slice(0, 3900),
+    disable_web_page_preview: true,
+  });
+  if (r?.ok === false) return { isError: true, text: `Status update failed: ${String(r?.description || r?.error || 'unknown')}` };
+  return { text: 'Status updated.' };
+}
+
+async function updateTodo(args) {
+  const items = Array.isArray(args?.todos) ? args.todos : [];
+  const normalized = items.slice(0, 100).map((i) => ({
+    content: String(i?.content ?? i?.title ?? '').slice(0, 300),
+    status: ['pending', 'in_progress', 'completed'].includes(i?.status)
+      ? i.status
+      : (i?.status === 'done' ? 'completed' : 'pending'),
+  })).filter((i) => i.content);
+  if (TODO_FILE) {
+    try {
+      await mkdir(dirname(TODO_FILE), { recursive: true });
+      await writeFile(TODO_FILE, JSON.stringify(normalized), 'utf8');
+    } catch {}
+  }
+  const done = normalized.filter((i) => i.status === 'completed').length;
+  return { text: `Todos updated (${done}/${normalized.length} completed).` };
+}
+
+const TOOLS = [
+  {
+    name: 'send_file',
+    description: 'Upload a file from the workspace to the Telegram chat. Use relative paths inside the workspace (e.g. "out_bundle/result.zip"). Always call this to deliver finished artifacts, patched binaries, source zips, screenshots, and reports to the user.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'File path inside the workspace (relative to workspace root).' },
+        caption: { type: 'string', description: 'Optional short caption for Telegram.' },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'update_status',
+    description: 'Update the live Telegram progress status message with a short line.',
+    inputSchema: {
+      type: 'object',
+      properties: { text: { type: 'string', description: 'Short progress status text.' } },
+      required: ['text'],
+    },
+  },
+  {
+    name: 'update_todo',
+    description: 'Publish/replace the visible task todo list shown in Telegram progress.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        todos: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              content: { type: 'string' },
+              status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] },
+            },
+            required: ['content', 'status'],
+          },
+        },
+      },
+      required: ['todos'],
+    },
+  },
+];
+
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + '\n');
+}
+
+function reply(id, result) {
+  send({ jsonrpc: '2.0', id, result });
+}
+
+function replyError(id, code, message) {
+  send({ jsonrpc: '2.0', id, error: { code, message } });
+}
+
+async function handle(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  const hasId = Object.prototype.hasOwnProperty.call(msg, 'id');
+  const method = String(msg.method || '');
+  if (!method) {
+    if (hasId) replyError(msg.id, -32600, 'Invalid Request');
+    return;
+  }
+  if (!hasId && method.startsWith('notifications/')) return;
+  try {
+    if (method === 'initialize') {
+      const requested = String(msg.params?.protocolVersion || '');
+      const protocolVersion = PROTOCOL_VERSIONS.has(requested) ? requested : DEFAULT_PROTOCOL_VERSION;
+      reply(msg.id, {
+        protocolVersion,
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: 'crai-tg', version: '1.0.0' },
+      });
+      return;
+    }
+    if (method === 'ping') {
+      reply(msg.id, {});
+      return;
+    }
+    if (method === 'tools/list') {
+      reply(msg.id, { tools: TOOLS });
+      return;
+    }
+    if (method === 'tools/call') {
+      const name = String(msg.params?.name || '');
+      const args = msg.params?.arguments && typeof msg.params.arguments === 'object' ? msg.params.arguments : {};
+      let out;
+      if (name === 'send_file') out = await sendFile(args);
+      else if (name === 'update_status') out = await updateStatus(args);
+      else if (name === 'update_todo') out = await updateTodo(args);
+      else {
+        reply(msg.id, { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true });
+        return;
+      }
+      const res = { content: [{ type: 'text', text: String(out?.text || '') }] };
+      if (out?.isError) res.isError = true;
+      reply(msg.id, res);
+      return;
+    }
+    if (method === 'resources/list') {
+      reply(msg.id, { resources: [] });
+      return;
+    }
+    if (method === 'prompts/list') {
+      reply(msg.id, { prompts: [] });
+      return;
+    }
+    if (hasId) replyError(msg.id, -32601, `Method not found: ${method}`);
+  } catch (err) {
+    if (hasId) replyError(msg.id, -32603, `Internal error: ${String(err?.message || err)}`);
+  }
+}
+
+let buffer = '';
+const MAX_LINE = 16 * 1024 * 1024;
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buffer += chunk;
+  let idx;
+  while ((idx = buffer.indexOf('\n')) >= 0) {
+    const line = buffer.slice(0, idx).trim();
+    buffer = buffer.slice(idx + 1);
+    if (!line) continue;
+    if (line.length > MAX_LINE) {
+      send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Message too large' } });
+      continue;
+    }
+    let msg;
+    try { msg = JSON.parse(line); } catch {
+      send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      continue;
+    }
+    Promise.resolve(handle(msg)).catch((e) => console.error('[tg-mcp] handler error', e?.message || e));
+  }
+});
+process.stdin.on('end', () => {
+  if (buffer.trim()) {
+    try { Promise.resolve(handle(JSON.parse(buffer.trim()))).catch(() => {}); } catch {}
+  }
+  process.exit(0);
+});
+process.stdin.on('error', () => process.exit(0));
