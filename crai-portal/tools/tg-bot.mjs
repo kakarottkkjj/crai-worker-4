@@ -3512,66 +3512,76 @@ export function handleTelegramWebhook(req, res) {
     const gate = new Promise((r) => { release = r; });
     const next = prev.then(() => gate, () => gate);
     uploadChunkQueues.set(uid, next);
-    prev.then(() => {
-      if (req.destroyed || req.aborted) {
-        if (uploadChunkQueues.get(uid) === next) uploadChunkQueues.delete(uid);
-        release();
-        return;
-      }
-      mkdirSync(TG_LOCAL_TMP, { recursive: true });
-      const tmpPath = join(TG_LOCAL_TMP, `up_${uid}.bin`);
-      let existingSize = 0;
-      try { existingSize = statSync(tmpPath).size; } catch {}
-      const MAX_CHUNK_BYTES = 100 * 1024 * 1024;
-      let tmpUnlinked = false;
-      const cleanupTmp = () => {
-        if (tmpUnlinked) return;
-        tmpUnlinked = true;
-        try { unlinkSync(tmpPath); } catch {}
-      };
-      const ws = createWriteStream(tmpPath, { flags: 'a' });
-      let bytes = 0;
-      let aborted = false;
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        if (uploadChunkQueues.get(uid) === next) uploadChunkQueues.delete(uid);
-        release();
-      };
-      req.on('aborted', () => { aborted = true; try { req.unpipe(ws); } catch {} try { ws.destroy(); } catch {} cleanupTmp(); done(); });
-      req.on('error', () => { aborted = true; try { req.unpipe(ws); } catch {} try { ws.destroy(); } catch {} cleanupTmp(); done(); });
-      req.on('data', (c) => {
-        if (aborted) return;
-        bytes += c.length;
-        if (bytes > MAX_CHUNK_BYTES || existingSize + bytes > MAX_TG_FILE_BYTES) {
-          aborted = true;
-          req.unpipe(ws);
-          ws.destroy();
-          cleanupTmp();
-          if (!res.headersSent) {
-            res.writeHead(413, { 'content-type': 'application/json' });
-            res.end('{"ok":false,"error":"file_too_large"}');
-          }
-          try { req.destroy(); } catch {}
-          done();
+    const runChunk = async () => {
+      try {
+        if (req.destroyed || req.aborted) {
+          if (uploadChunkQueues.get(uid) === next) uploadChunkQueues.delete(uid);
+          release();
+          return;
         }
-      });
-      req.pipe(ws);
-      ws.on('finish', () => {
-        done();
-        if (aborted || res.headersSent) return;
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, bytes }));
-      });
-      ws.on('error', () => {
-        done();
-        if (aborted || res.headersSent) return;
-        res.writeHead(500, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'write_err' }));
-      });
-      ws.on('close', done);
-    });
+        mkdirSync(TG_LOCAL_TMP, { recursive: true });
+        const tmpPath = join(TG_LOCAL_TMP, `up_${uid}.bin`);
+        let existingSize = 0;
+        try { existingSize = statSync(tmpPath).size; } catch {}
+        const MAX_CHUNK_BYTES = 100 * 1024 * 1024;
+        let tmpUnlinked = false;
+        const cleanupTmp = () => {
+          if (tmpUnlinked) return;
+          tmpUnlinked = true;
+          try { unlinkSync(tmpPath); } catch {}
+        };
+        const ws = createWriteStream(tmpPath, { flags: 'a' });
+        let bytes = 0;
+        let aborted = false;
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          if (uploadChunkQueues.get(uid) === next) uploadChunkQueues.delete(uid);
+          release();
+        };
+        req.on('aborted', () => { aborted = true; try { req.unpipe(ws); } catch {} try { ws.destroy(); } catch {} cleanupTmp(); done(); });
+        req.on('error', () => { aborted = true; try { req.unpipe(ws); } catch {} try { ws.destroy(); } catch {} cleanupTmp(); done(); });
+        req.on('data', (c) => {
+          if (aborted) return;
+          bytes += c.length;
+          if (bytes > MAX_CHUNK_BYTES || existingSize + bytes > MAX_TG_FILE_BYTES) {
+            aborted = true;
+            req.unpipe(ws);
+            ws.destroy();
+            cleanupTmp();
+            if (!res.headersSent) {
+              res.writeHead(413, { 'content-type': 'application/json' });
+              res.end('{"ok":false,"error":"file_too_large"}');
+            }
+            try { req.destroy(); } catch {}
+            done();
+          }
+        });
+        req.pipe(ws);
+        ws.on('finish', () => {
+          done();
+          if (aborted || res.headersSent) return;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, bytes }));
+        });
+        ws.on('error', () => {
+          done();
+          if (aborted || res.headersSent) return;
+          res.writeHead(500, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'write_err' }));
+        });
+        ws.on('close', done);
+      } catch (err) {
+        if (uploadChunkQueues.get(uid) === next) uploadChunkQueues.delete(uid);
+        release();
+        if (!res.headersSent) {
+          res.writeHead(500, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'chunk_err' }));
+        }
+      }
+    };
+    prev.then(runChunk, runChunk).catch(() => {});
     return true;
   }
 
