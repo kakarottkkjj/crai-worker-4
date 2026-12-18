@@ -94,12 +94,35 @@ async function auditWorker(name, specs) {
     let txt = String(j?.choices?.[0]?.message?.content || '').trim();
     if (!txt) throw new Error(`audit API returned empty content (finish=${j?.choices?.[0]?.finish_reason || '?'})`);
     txt = txt.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-    const firstBrace = txt.indexOf('{');
-    const lastBrace = txt.lastIndexOf('}');
-    if (firstBrace > 0 || lastBrace !== txt.length - 1) {
-      if (firstBrace !== -1 && lastBrace > firstBrace) txt = txt.slice(firstBrace, lastBrace + 1);
+    let parsed;
+    try {
+      parsed = JSON.parse(txt);
+    } catch {
+      const firstBrace = txt.indexOf('{');
+      let end = -1;
+      if (firstBrace !== -1) {
+        let depth = 0;
+        let inStr = false;
+        let esc = false;
+        for (let i = firstBrace; i < txt.length; i++) {
+          const ch = txt[i];
+          if (inStr) {
+            if (esc) esc = false;
+            else if (ch === '\\') esc = true;
+            else if (ch === '"') inStr = false;
+            continue;
+          }
+          if (ch === '"') { inStr = true; continue; }
+          if (ch === '{') depth++;
+          else if (ch === '}') {
+            depth--;
+            if (depth === 0) { end = i; break; }
+          }
+        }
+      }
+      if (end > firstBrace) parsed = JSON.parse(txt.slice(firstBrace, end + 1));
+      else throw new Error(`audit response is not valid JSON (len=${txt.length})`);
     }
-    const parsed = JSON.parse(txt);
     if (!Array.isArray(parsed?.bugs)) throw new Error('audit response must contain a bugs array');
     return parsed.bugs.filter((b) => b && (b.severity === 'CRITICAL' || b.severity === 'HIGH'));
   } catch (err) {
