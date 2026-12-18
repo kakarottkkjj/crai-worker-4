@@ -1,3 +1,8 @@
+---
+name: deobfuscate
+description: Deobfuscation, string decoding (XOR/Base64/AES/RC4) and archive/script forensics for obfuscated samples.
+---
+
 # Skill: Deobfuscation, String Decoding & Archive Forensics
 
 ## Trigger
