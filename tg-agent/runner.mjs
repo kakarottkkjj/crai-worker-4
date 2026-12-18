@@ -1723,6 +1723,7 @@ async function runTask(warmRound = 0) {
         ...dshToolEnv,
         DSH_HOME: dshHome,
         DSH_PERMISSION_MODE: DSH_PERMISSION_MODE,
+        CRAI_DSH_PERSONA_PREFIX: buildDshAgentsMd({ workDir: WORK_DIR, isWin: IS_WIN, langName: LANG_NAME }),
         DSH_TELEMETRY_DISABLED: '1',
         CRAI_API_KEY: API_KEY,
         CRAI_API_BASE: API_BASE,
