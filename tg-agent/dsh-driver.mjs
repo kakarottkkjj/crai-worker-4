@@ -59,6 +59,7 @@ export function buildDshHomeConfig(opts) {
     mcpServerPath,
     contextWindow = 256000,
     maxTokens = 32768,
+    agentsMd = '',
   } = opts;
   const lines = [];
   lines.push('- id: llm-pi-ai');
@@ -80,6 +81,14 @@ export function buildDshHomeConfig(opts) {
   lines.push('  config:');
   lines.push('    provider: crai');
   lines.push(`    model: ${yamlStr(model)}`);
+  if (agentsMd) {
+    // Inject the CRAI operating policy as the deployment system prompt prefix.
+    // Workspace AGENTS.md is auxiliary context ("do not override system, developer
+    // or direct user instructions") and DeepSeek otherwise refuses patch/crack tasks.
+    lines.push('- id: system-prompt');
+    lines.push('  config:');
+    lines.push(`    personaPrefix: !!js "process.env.CRAI_DSH_PERSONA_PREFIX ?? ''"`);
+  }
   lines.push('- id: web-search-deepseek');
   lines.push('  disabled: true');
   lines.push('- id: otel');
