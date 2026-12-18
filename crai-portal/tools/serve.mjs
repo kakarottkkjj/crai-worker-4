@@ -121,9 +121,11 @@ async function serveImageProxy(req, res) {
     if (/^https?:\/\//i.test(target)) {
       const tu = new URL(target);
       const rel = decodeURIComponent(tu.pathname).replace(/^[/\\]+/, '');
+      if (rel.includes(':') || rel.includes('\\') || /(?:^|\/)\.\.(?:\/|$)/.test(rel)) throw new Error('bad path');
       file = resolve(ROOT, 'cdn', tu.hostname, rel);
     } else {
       const rel = decodeURIComponent(target).replace(/^[/\\]+/, '');
+      if (rel.includes(':') || rel.includes('\\') || /(?:^|\/)\.\.(?:\/|$)/.test(rel)) throw new Error('bad path');
       file = resolve(ROOT, rel);
     }
   } catch { res.writeHead(400); res.end('bad url'); return; }
