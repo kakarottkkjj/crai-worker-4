@@ -121,7 +121,7 @@ export function buildDshHomeConfig(opts) {
     lines.push('          CRAI_TODO_FILE: !!js "process.env.CRAI_TODO_FILE ?? \'\'"');
     lines.push('        toolCallTimeoutMs: 900000');
     lines.push('        startupTimeoutMs: 20000');
-    lines.push('        closeTimeoutMs: 3000');
+  lines.push('        closeTimeoutMs: 30000');
     // V-07: fail the turn fast (clear mcp-client(tg) error) when the tg MCP
     // bridge cannot start, instead of silently running without send_file.
     lines.push('        failOnStartupError: true');
