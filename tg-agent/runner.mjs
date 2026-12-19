@@ -8,9 +8,9 @@ import { createShellIsolation } from './shell-isolation.mjs';
 import { finalDeliveryStatus, transferProgress } from './delivery-status.mjs';
 import { findDshBin, writeDshHome, runDshTask } from './dsh-driver.mjs';
 import { buildDshAgentsMd } from './dsh-agents-md.mjs';
-import { createWriteStream, openSync, closeSync, realpathSync, lstatSync, existsSync, mkdtempSync, chmodSync, constants } from 'node:fs';
+import { createWriteStream, openSync, closeSync, fchmodSync, realpathSync, lstatSync, existsSync, mkdtempSync, chmodSync, constants } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { mkdir, readFile, writeFile, appendFile, readdir, stat, lstat, open, chmod } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, appendFile, readdir, stat, lstat, open, chmod, unlink, copyFile, cp } from 'node:fs/promises';
 import { join, resolve, basename, dirname, sep, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { lookup as dnsLookup } from 'node:dns/promises';
@@ -397,6 +397,48 @@ async function sendFormattedMessage(text, replyMarkup = undefined) {
   return await tgCall('sendMessage', fallback);
 }
 
+// WORK_DIR is 0777 and shared with the `nobody` DSH/MCP process. Runner writes
+// there must never follow a symlink planted by the sandbox user (V-04): drop
+// whatever sits at the path, then create exclusively with O_EXCL|O_NOFOLLOW.
+// The mode is applied through the fd (fchmod) because the process umask strips
+// group/other bits and a path-based chmod could be raced with a symlink swap.
+async function writeWorkFileNoFollow(absPath, content, mode = 0o644) {
+  try {
+    await unlink(absPath);
+  } catch (e) {
+    if (e?.code !== 'ENOENT') throw e;
+  }
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW;
+  const fh = await open(absPath, flags, mode);
+  try {
+    await fh.writeFile(content, 'utf8');
+    if (!IS_WIN) await fh.chmod(mode).catch(() => {});
+  } finally {
+    await fh.close();
+  }
+}
+
+// `.crai-meta` is written by tg-mcp-server (uid nobody): 0777 dir + 0666 files.
+async function prepareNobodyMetaDir(metaDir) {
+  let st = null;
+  try {
+    st = await lstat(metaDir);
+  } catch (e) {
+    if (e?.code !== 'ENOENT') throw e;
+  }
+  if (st && (st.isSymbolicLink() || !st.isDirectory())) {
+    await unlink(metaDir);
+    st = null;
+  }
+  if (!st) await mkdir(metaDir, { mode: 0o777 });
+  if (!IS_WIN) {
+    // fchmod an O_NOFOLLOW|O_DIRECTORY fd: chmod(path) would follow a symlink
+    // swapped in by nobody between the lstat and the chmod.
+    const dfh = await open(metaDir, constants.O_RDONLY | constants.O_DIRECTORY | NOFOLLOW);
+    try { await dfh.chmod(0o777); } finally { await dfh.close(); }
+  }
+}
+
 async function sendLongText(text) {
   const clean = String(text || '').trim();
   if (!clean) return;
@@ -411,7 +453,7 @@ async function sendLongText(text) {
       generatedReportName = reportName;
     }
     const reportPath = join(WORK_DIR, reportName);
-    await writeFile(reportPath, clean, 'utf8');
+    await writeWorkFileNoFollow(reportPath, clean, 0o644);
     const shortPreview = clean.split(/\r?\n/).filter((l) => l.trim()).slice(0, 4).join('\n').slice(0, 320);
     await sendFormattedMessage(
       `${shortPreview}\n\n📄 Đã đóng gói báo cáo đầy đủ (${clean.length} ký tự) vào tệp \`${reportName}\` bên dưới.`,
@@ -556,17 +598,26 @@ async function downloadSingleTelegramFile(fileId, rawName = '') {
   }
   let safeName = (rawName || hdrName || 'input.bin').replace(/[^a-zA-Z0-9._-]/g, '_');
   if (!safeName || safeName === '.' || safeName === '..') safeName = 'input.bin';
+  // lstat, not existsSync: a dangling symlink planted by `nobody` in a warm-round
+  // WORK_DIR must count as a collision instead of being written through.
+  const taken = (p) => { try { lstatSync(p); return true; } catch { return false; } };
   let dest = join(WORK_DIR, safeName);
-  if (existsSync(dest)) {
+  if (taken(dest)) {
     const dotIdx = safeName.lastIndexOf('.');
     const base = dotIdx > 0 ? safeName.slice(0, dotIdx) : safeName;
     const ext = dotIdx > 0 ? safeName.slice(dotIdx) : '';
     let idx = 2;
-    while (existsSync(join(WORK_DIR, `${base}_${idx}${ext}`))) idx++;
+    while (taken(join(WORK_DIR, `${base}_${idx}${ext}`))) idx++;
     safeName = `${base}_${idx}${ext}`;
     dest = join(WORK_DIR, safeName);
   }
-  await pipeline(Readable.fromWeb(r.body), createWriteStream(dest));
+  const fd = openSync(dest, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW, 0o644);
+  try {
+    await pipeline(Readable.fromWeb(r.body), createWriteStream(null, { fd, autoClose: false }));
+    if (!IS_WIN) { try { fchmodSync(fd, 0o644); } catch {} }
+  } finally {
+    try { closeSync(fd); } catch {}
+  }
   const st = await stat(dest);
   return { path: dest, name: safeName, size: st.size };
 }
@@ -1048,9 +1099,12 @@ async function executeTool(name, args, isSubagent = false, skillBudget = null) {
         // dsh-style spill-to-disk: keep full output searchable instead of discarding the middle!
         spillCounter++;
         const workSpillDir = join(WORK_DIR, '.spill');
-        await mkdir(workSpillDir, { recursive: true });
+        let spillSt = null;
+        try { spillSt = await lstat(workSpillDir); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
+        if (spillSt && (spillSt.isSymbolicLink() || !spillSt.isDirectory())) throw new Error('unsafe .spill directory');
+        if (!spillSt) await mkdir(workSpillDir, { recursive: true });
         const spillRel = `.spill/step_${spillCounter}.log`;
-        await writeFile(join(WORK_DIR, spillRel), combined, 'utf8');
+        await writeWorkFileNoFollow(join(WORK_DIR, spillRel), combined, 0o644);
         return `${combined.slice(0, 4500)}\n...[spilled full ${combined.length} chars to ${spillRel} — use grep_files or read_file(offset) to inspect without re-running]...\n${combined.slice(-3000)}`;
       }
       return combined || '(no output)';
@@ -1942,33 +1996,79 @@ async function runTask(warmRound = 0) {
   };
 
   let llmProxy = null;
+  let dshHomeToClean = '';
   try {
   if (USE_DSH) {
     await updateStatus('⚙️ Khởi chạy dsh agent...', true);
     try {
       const dshBin = await findDshBin();
       if (!dshBin) throw new Error('dsh CLI not found (install @deepseek-ai/dsh)');
+      // Fail closed: on Linux the whole DSH tree (bash/MCP children included) must
+      // run under uid nobody; never fall back to the runner uid for DSH.
+      if (!IS_WIN && !shellIsolation.isVerified()) {
+        throw new Error('shell isolation is not verified; refusing to start dsh as runner');
+      }
+      // WORK_DIR is shared with nobody: make sure it is writable before the launch.
+      if (!IS_WIN) await chmod(WORK_DIR, 0o777);
       // Start the localhost LLM proxy before writing the DSH home so the config
       // only ever points at this ephemeral endpoint.
       llmProxy = await startLlmProxy(API_BASE, API_KEY);
-      const dshHome = process.env.CRAI_DSH_HOME && process.env.CRAI_DSH_HOME.trim()
+      // DSH_HOME holds DSH's own config/state. On Linux it is a fresh dir under
+      // /tmp (TMPDIR may be runner-private) owned by nobody (0700) and writable by
+      // DSH. The runner never stores secrets there. On Windows keep the old layout.
+      const explicitDshHome = process.env.CRAI_DSH_HOME && process.env.CRAI_DSH_HOME.trim()
         ? resolve(process.env.CRAI_DSH_HOME.trim())
-        : join(RUNNER_PRIV_DIR, 'dsh-home');
-      const sentLogPath = join(RUNNER_PRIV_DIR, 'tg-sent.jsonl');
-      const todoFilePath = join(RUNNER_PRIV_DIR, 'tg-todo.json');
+        : '';
+      const dshHome = IS_WIN
+        ? (explicitDshHome || join(RUNNER_PRIV_DIR, 'dsh-home'))
+        : mkdtempSync(join('/tmp', 'crai-dsh-'));
+      // /home/runner is 0750 on GitHub runners, so uid `nobody` cannot traverse the checkout:
+      // copy the MCP bridge and the skill library into the fresh DSH_HOME before handing it over.
+      let mcpServerForDsh = DSH_MCP_SERVER_PATH;
+      let skillsDirForDsh = existsSync(DSH_SKILLS_DIR) ? DSH_SKILLS_DIR : '';
+      if (!IS_WIN) {
+        try {
+          mcpServerForDsh = join(dshHome, 'tg-mcp-server.mjs');
+          await copyFile(DSH_MCP_SERVER_PATH, mcpServerForDsh);
+        } catch (e) {
+          mcpServerForDsh = '';
+          console.error('[runner] mcp bridge copy failed:', String(e?.message || e).slice(0, 200));
+        }
+        try {
+          if (existsSync(DSH_SKILLS_DIR)) {
+            skillsDirForDsh = join(dshHome, 'skills');
+            await cp(DSH_SKILLS_DIR, skillsDirForDsh, { recursive: true });
+          } else skillsDirForDsh = '';
+        } catch (e) {
+          skillsDirForDsh = '';
+          console.error('[runner] skills copy failed:', String(e?.message || e).slice(0, 200));
+        }
+      }
+      // Sent log + todo are written by tg-mcp-server as nobody, so they live in a
+      // workspace-local 0777 dir with 0666 files instead of RUNNER_PRIV_DIR (0700).
+      const metaDir = join(WORK_DIR, '.crai-meta');
+      const sentLogPath = join(metaDir, 'tg-sent.jsonl');
+      const todoFilePath = join(metaDir, 'tg-todo.json');
       // Session file is per status message so each warm task starts fresh.
       const dshSessionFile = join(RUNNER_PRIV_DIR, `dsh-session-${Number(STATUS_MSG_ID) || 0}.txt`);
-      try { await writeFile(sentLogPath, '', 'utf8'); } catch {}
-      try { await writeFile(todoFilePath, '[]', 'utf8'); } catch {}
+      await prepareNobodyMetaDir(metaDir);
+      try { await writeWorkFileNoFollow(sentLogPath, '', 0o666); } catch {}
+      try { await writeWorkFileNoFollow(todoFilePath, '[]', 0o666); } catch {}
       await writeDshHome(dshHome, {
         apiBase: llmProxy.baseUrl,
         model: MODEL,
-        skillsDir: existsSync(DSH_SKILLS_DIR) ? DSH_SKILLS_DIR : '',
-        mcpServerPath: DSH_MCP_SERVER_PATH,
+        skillsDir: skillsDirForDsh,
+        mcpServerPath: mcpServerForDsh,
         contextWindow: Number(process.env.CRAI_DSH_CONTEXT_WINDOW || 256000),
         maxTokens: Number(process.env.CRAI_DSH_MAX_TOKENS || 32768),
         agentsMd: buildDshAgentsMd({ workDir: WORK_DIR, isWin: IS_WIN, langName: LANG_NAME }),
       });
+      if (!IS_WIN) {
+        // chmod before chown: once owned by nobody the runner can no longer chmod it.
+        dshHomeToClean = dshHome;
+        await chmod(dshHome, 0o700);
+        await shellIsolation.chownNobody(dshHome);
+      }
       const dshToolEnv = IS_WIN
         ? {
             PATH: `C:\\re-tools\\venv\\Scripts;C:\\re-tools\\bin;C:\\re-tools\\dotnet-tools;C:\\Program Files\\Git\\usr\\bin;C:\\Program Files\\Git\\bin;C:\\Program Files\\dotnet;${process.env.SystemRoot || 'C:\\Windows'}\\System32;${process.env.SystemRoot || 'C:\\Windows'};${process.env.SystemRoot || 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0;E:\\Dev\\packages\\npm-global;${process.env.PATH ? ';' + process.env.PATH : ''}`,
@@ -2000,10 +2100,16 @@ async function runTask(warmRound = 0) {
           };
       // Explicit allowlist: no platform secrets (bot token, API key, GitHub
       // tokens) ever enter the DSH process or its MCP child.
+      // TMPDIR/TEMP/TMP from the runner env are only forwarded on Windows; on Linux
+      // they could point at a runner-private dir that `nobody` cannot traverse.
       const dshEnv = {
-        ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
-        ...(process.env.TEMP ? { TEMP: process.env.TEMP } : {}),
-        ...(process.env.TMP ? { TMP: process.env.TMP } : {}),
+        ...(IS_WIN
+          ? {
+              ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
+              ...(process.env.TEMP ? { TEMP: process.env.TEMP } : {}),
+              ...(process.env.TMP ? { TMP: process.env.TMP } : {}),
+            }
+          : { TMPDIR: '/tmp' }),
         LANG: process.env.LANG || 'C.UTF-8',
         ...dshToolEnv,
         DSH_HOME: dshHome,
@@ -2043,7 +2149,7 @@ async function runTask(warmRound = 0) {
               sentDeliverables.push({ fileId: String(e.fileId), fileName: fn, fileSize: Number(e.fileSize || 0) });
             }
           }
-          if (existsSync(sentLogPath)) await writeFile(sentLogPath, '', 'utf8').catch(() => {});
+          try { await writeWorkFileNoFollow(sentLogPath, '', 0o666); } catch {}
         } catch {}
       };
       const consumeTodoFile = async () => {
@@ -2088,13 +2194,19 @@ async function runTask(warmRound = 0) {
         }
       };
       const buildPrompt = (text) => `${text}\n\n[Quan trọng: Mọi file làm việc nằm trong workspace hiện tại; dùng đường dẫn tương đối khi gọi mcp__tg__send_file. Kết thúc bằng báo cáo ngắn gọn bằng ${LANG_NAME}.]`;
+      // Linux: every DSH turn is launched via `sudo -n -u nobody` with the full
+      // allowlisted dshEnv. detached (set in dsh-driver) makes killTree(-pid) reach
+      // sudo + dsh + its children. Windows keeps the plain current-user spawn.
+      const launchDsh = IS_WIN
+        ? undefined
+        : (cmd, args, options) => shellIsolation.spawnAsNobody([cmd, ...args], options);
       dshCtx = {
         dshBin, dshHome, dshEnv, dshSessionFile, consumeSentLog, consumeTodoFile, buildPrompt, remainingMs, onDshEvent,
         runFollowup: async (promptText, opts = {}) => {
           const r = await runDshTask({
             dshBin, dshHome, cwd: WORK_DIR, prompt: buildPrompt(promptText), env: dshEnv,
             sessionFile: dshSessionFile, permissionMode: DSH_PERMISSION_MODE, timeoutMs: remainingMs(), onEvent: onDshEvent,
-            signal: abortController.signal,
+            signal: abortController.signal, launch: launchDsh,
           });
           await applyDshResult(r, opts);
           return r;
@@ -2790,6 +2902,10 @@ async function runTask(warmRound = 0) {
   }
   } finally {
     if (llmProxy) await llmProxy.close().catch(() => {});
+    if (dshHomeToClean && !IS_WIN) {
+      await shellIsolation.removeTree(dshHomeToClean).catch(() => {});
+      dshHomeToClean = '';
+    }
   }
   } finally {
     runnerPhase = 'idle';

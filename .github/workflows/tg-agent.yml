@@ -931,6 +931,14 @@ jobs:
           TRIEOF
           chmod +x /tmp/re-tools/bin/crai-triage
 
+      - name: Harden tool caches against sandbox writes (Linux)
+        run: |
+          # DSH/MCP now run as `nobody`: root-own the cached toolchains and strip
+          # group/other write so a task cannot poison the Actions cache (V-05).
+          # Best effort: a broken cache must not fail the whole job.
+          sudo chown -R root:root /tmp/re-tools /tmp/pw-tools || true
+          sudo chmod -R a+rX,go-w /tmp/re-tools /tmp/pw-tools || true
+
       - name: Run isolated AI Agent Sandbox
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}

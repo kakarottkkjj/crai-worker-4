@@ -182,6 +182,7 @@ export async function runDshTurn(opts) {
     timeoutMs = 4_000_000,
     onEvent = null,
     signal = null,
+    launch = null,
   } = opts;
   return await new Promise((resolveDone) => {
     if (signal?.aborted) {
@@ -197,13 +198,19 @@ export async function runDshTurn(opts) {
     if (sessionId) args.push('--session-id', sessionId);
     let child;
     try {
-      child = spawn(process.execPath, args, {
+      const spawnOpts = {
         cwd,
         env,
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: !IS_WIN,
         windowsHide: true,
-      });
+      };
+      // Linux runner passes a `launch(cmd, args, opts)` that wraps the command in
+      // `sudo -n -u nobody -- /usr/bin/env -i ...`. Windows keeps the plain spawn.
+      child = typeof launch === 'function'
+        ? launch(process.execPath, args, spawnOpts)
+        : spawn(process.execPath, args, spawnOpts);
+      if (!child) throw new Error('dsh launch returned no child process');
     } catch (e) {
       resolveDone({
         ok: false, completed: false, exitCode: -1, sessionId, aborted: false,
@@ -390,15 +397,16 @@ export async function runDshTask(opts) {
     timeoutMs = 4_000_000,
     onEvent = null,
     signal = null,
+    launch = null,
   } = opts;
   let sid = readSessionFile(sessionFile);
-  let res = await runDshTurn({ dshBin, dshHome, cwd, prompt, env, sessionId: sid, permissionMode, timeoutMs, onEvent, signal });
+  let res = await runDshTurn({ dshBin, dshHome, cwd, prompt, env, sessionId: sid, permissionMode, timeoutMs, onEvent, signal, launch });
   if (sid && !res.completed && !res.aborted && !signal?.aborted && (res.exitCode !== 0 || res.spawnError) && !res.timedOut) {
     const errTxt = `${res.stderrTail}\n${res.errors.join('\n')}`;
     if (/session|recorded in|adopt|unknown|not found/i.test(errTxt) && res.toolCalls.length === 0) {
       try { if (sessionFile && existsSync(sessionFile)) unlinkSync(sessionFile); } catch {}
       sid = '';
-      res = await runDshTurn({ dshBin, dshHome, cwd, prompt, env, sessionId: '', permissionMode, timeoutMs, onEvent, signal });
+      res = await runDshTurn({ dshBin, dshHome, cwd, prompt, env, sessionId: '', permissionMode, timeoutMs, onEvent, signal, launch });
     }
   }
   if (res.sessionId && sessionFile && !res.aborted && !signal?.aborted) {
