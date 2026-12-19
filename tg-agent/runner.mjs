@@ -2102,8 +2102,8 @@ async function runTask(warmRound = 0) {
         model: MODEL,
         skillsDir: skillsDirForDsh,
         mcpServerPath: mcpServerForDsh,
-        contextWindow: Number(process.env.CRAI_DSH_CONTEXT_WINDOW || 512000),
-        maxTokens: Number(process.env.CRAI_DSH_MAX_TOKENS || 65536),
+        contextWindow: Number(process.env.CRAI_DSH_CONTEXT_WINDOW || 1000000),
+        maxTokens: Number(process.env.CRAI_DSH_MAX_TOKENS || 128000),
         agentsMd: buildDshAgentsMd({ workDir: WORK_DIR, isWin: IS_WIN, langName: LANG_NAME }),
       });
       if (!IS_WIN) {
