@@ -122,7 +122,9 @@ export function buildDshHomeConfig(opts) {
     lines.push('        toolCallTimeoutMs: 900000');
     lines.push('        startupTimeoutMs: 20000');
     lines.push('        closeTimeoutMs: 3000');
-    lines.push('        failOnStartupError: false');
+    // V-07: fail the turn fast (clear mcp-client(tg) error) when the tg MCP
+    // bridge cannot start, instead of silently running without send_file.
+    lines.push('        failOnStartupError: true');
   }
   return lines.join('\n') + '\n';
 }
@@ -183,6 +185,9 @@ export async function runDshTurn(opts) {
     onEvent = null,
     signal = null,
     launch = null,
+    // Test hooks only; production defaults are the tuned values.
+    closeGraceMs = 8000,
+    minTimeoutMs = 10_000,
   } = opts;
   return await new Promise((resolveDone) => {
     if (signal?.aborted) {
@@ -190,7 +195,7 @@ export async function runDshTurn(opts) {
         ok: false, completed: false, exitCode: -1, sessionId, aborted: true,
         finalReply: '', finalReason: null, timedOut: false,
         toolCalls: [], toolResults: [], todos: null, errors: ['aborted'],
-        stderrTail: '', spawnError: '',
+        stderrTail: '', spawnError: '', killed: false, eventCount: 0, pid: 0,
       });
       return;
     }
@@ -216,10 +221,11 @@ export async function runDshTurn(opts) {
         ok: false, completed: false, exitCode: -1, sessionId, aborted: false,
         finalReply: '', finalReason: null, timedOut: false,
         toolCalls: [], toolResults: [], todos: null, errors: [String(e?.message || e)],
-        stderrTail: '', spawnError: String(e?.message || e),
+        stderrTail: '', spawnError: String(e?.message || e), killed: false, eventCount: 0, pid: 0,
       });
       return;
     }
+    const childPid = Number(child.pid) || 0;
     child.stdin.on('error', () => {});
     const toolCalls = [];
     const toolResults = [];
@@ -236,30 +242,55 @@ export async function runDshTurn(opts) {
     let settled = false;
     let timer = null;
     let closeGrace = null;
-    let activeToolCalls = 0;
+    // V-19: pending tool calls keyed by callId (a stale/mismatched result can no
+    // longer decrement an unrelated call). Cleared when the terminal `final` arrives.
+    const activeCalls = new Set();
     let lastStdoutAt = Date.now();
     let idleWatch = null;
     let aborted = false;
+    let killed = false;
+    // Progress events only: dsh emits a terminal {type:'error'} event for a
+    // missing resume session, so error events must not block the V-16 retry.
+    let eventCount = 0;
+
+    // V-19: absorb a trailing partial chunk before settling so a final/error
+    // event written just before timeout/closeGrace is not lost.
+    const flushStdout = () => {
+      if (!stdoutBuf) return;
+      const rest = stdoutBuf;
+      stdoutBuf = '';
+      for (const line of rest.split('\n')) processLine(line);
+    };
+
+    const killChild = () => {
+      killed = true;
+      killTree(child);
+    };
 
     const onAbort = () => {
       if (settled) return;
       aborted = true;
-      killTree(child);
+      killChild();
       finish(-1);
     };
 
     const finish = (exitCode, spawnError = '') => {
       if (settled) return;
+      flushStdout();
       settled = true;
       if (signal) signal.removeEventListener('abort', onAbort);
       if (timer) clearTimeout(timer);
       if (closeGrace) clearTimeout(closeGrace);
       if (idleWatch) clearInterval(idleWatch);
       resolveDone({
-        ok: exitCode === 0 && !timedOut && !aborted,
+        // V-19: a child we had to kill is never ok, even if it exits with code 0.
+        ok: exitCode === 0 && !timedOut && !aborted && !killed,
         completed: finalReason?.kind === 'completed' && !timedOut && !aborted,
         exitCode,
         aborted,
+        killed,
+        eventCount,
+        pid: childPid,
         sessionId: newSessionId || sessionId,
         finalReply: String(finalReply || '').trim(),
         finalReason: finalReason || null,
@@ -275,6 +306,7 @@ export async function runDshTurn(opts) {
 
     const handleEvent = (ev) => {
       if (!ev || typeof ev !== 'object') return;
+      if (ev.type !== 'error') eventCount++;
       if (ev.sessionId && typeof ev.sessionId === 'string') {
         if (!newSessionId) newSessionId = ev.sessionId;
       }
@@ -285,18 +317,22 @@ export async function runDshTurn(opts) {
           input: ev.input && typeof ev.input === 'object' ? ev.input : {},
         };
         toolCalls.push(tc);
-        activeToolCalls++;
+        activeCalls.add(tc.callId);
         if (/todo_write$/i.test(tc.tool) && Array.isArray(tc.input?.todos)) todoState = tc.input.todos;
       } else if (ev.type === 'tool_result') {
+        const rid = String(ev.callId || '');
         toolResults.push({
-          callId: String(ev.callId || ''),
+          callId: rid,
           status: String(ev.status || ''),
           result: typeof ev.result === 'string' ? ev.result : JSON.stringify(ev.result ?? ''),
           error: ev.error ?? null,
         });
-        if (activeToolCalls > 0) activeToolCalls--;
+        activeCalls.delete(rid);
       } else if (ev.type === 'final') {
         sawFinal = true;
+        // V-19: final ends the turn; calls without a tool_result (dsh only emits
+        // results for append surfaces) are stale and must not block closeGrace.
+        activeCalls.clear();
         if (typeof ev.text === 'string') finalReply = ev.text;
         if (ev.reason !== undefined) finalReason = ev.reason;
       } else if (ev.type === 'error') {
@@ -330,11 +366,11 @@ export async function runDshTurn(opts) {
         processLine(line);
       }
       if (sawFinal && !closeGrace) {
-        if (activeToolCalls === 0) {
+        if (activeCalls.size === 0) {
           closeGrace = setTimeout(() => {
-            killTree(child);
+            killChild();
             finish(0);
-          }, 8000);
+          }, closeGraceMs);
         }
       }
     });
@@ -347,18 +383,14 @@ export async function runDshTurn(opts) {
       finish(-1, String(err?.message || err));
     });
     child.on('close', (code) => {
-      if (stdoutBuf.trim()) {
-        const rest = stdoutBuf;
-        stdoutBuf = '';
-        for (const line of rest.split('\n')) processLine(line);
-      }
+      flushStdout();
       finish(typeof code === 'number' ? code : -1);
     });
 
     // If stdout goes silent after a final event (lingering child/hung tool), reap cleanly.
     idleWatch = setInterval(() => {
       if (sawFinal && !closeGrace && Date.now() - lastStdoutAt > 45_000) {
-        killTree(child);
+        killChild();
         finish(0);
       }
     }, 5000);
@@ -366,10 +398,10 @@ export async function runDshTurn(opts) {
 
     timer = setTimeout(() => {
       timedOut = true;
-      killTree(child);
+      killChild();
       errors.push(`dsh timed out after ${Math.round(timeoutMs / 1000)}s`);
       setTimeout(() => finish(-1), 3000);
-    }, Math.max(10_000, timeoutMs));
+    }, Math.max(minTimeoutMs, timeoutMs));
 
     if (signal) {
       signal.addEventListener('abort', onAbort, { once: true });
@@ -400,14 +432,17 @@ export async function runDshTask(opts) {
     launch = null,
   } = opts;
   let sid = readSessionFile(sessionFile);
+  const startedAt = Date.now();
   let res = await runDshTurn({ dshBin, dshHome, cwd, prompt, env, sessionId: sid, permissionMode, timeoutMs, onEvent, signal, launch });
-  if (sid && !res.completed && !res.aborted && !signal?.aborted && (res.exitCode !== 0 || res.spawnError) && !res.timedOut) {
-    const errTxt = `${res.stderrTail}\n${res.errors.join('\n')}`;
-    if (/session|recorded in|adopt|unknown|not found/i.test(errTxt) && res.toolCalls.length === 0) {
-      try { if (sessionFile && existsSync(sessionFile)) unlinkSync(sessionFile); } catch {}
-      sid = '';
-      res = await runDshTurn({ dshBin, dshHome, cwd, prompt, env, sessionId: '', permissionMode, timeoutMs, onEvent, signal, launch });
-    }
+  // V-16: retry with a fresh session ONLY when dsh itself rejected the resumed
+  // session ("does not exist"), nothing ran (no tool calls, no progress events)
+  // and only with the time that is actually left in the budget.
+  const retryPlan = signal?.aborted ? null : planResumeRetry(sid, res, { timeoutMs, elapsedMs: Date.now() - startedAt });
+  if (retryPlan) {
+    console.error(`[dsh] dsh.resume_retry sid=${sid} remaining_ms=${retryPlan.remainingMs}`);
+    try { if (sessionFile && existsSync(sessionFile)) unlinkSync(sessionFile); } catch {}
+    sid = '';
+    res = await runDshTurn({ dshBin, dshHome, cwd, prompt, env, sessionId: '', permissionMode, timeoutMs: retryPlan.remainingMs, onEvent, signal, launch });
   }
   if (res.sessionId && sessionFile && !res.aborted && !signal?.aborted) {
     try {
@@ -421,4 +456,90 @@ export async function runDshTask(opts) {
 export function buildDshEnv(baseEnv, toolEnv) {
   const env = { ...baseEnv, ...toolEnv };
   return env;
+}
+
+// ---------------------------------------------------------------------------
+// Batch B reliability helpers (pure; no I/O of their own)
+// ---------------------------------------------------------------------------
+
+// V-16: retry the turn without --session-id only when dsh rejected the resumed
+// session itself: non-zero exit with no spawn error, no tool calls, no progress
+// events (a terminal {type:'error'} event is not progress) and stderr/errors
+// matching "does not exist".
+export function shouldRetryResume(res) {
+  if (!res || typeof res !== 'object') return false;
+  if (res.spawnError) return false;
+  if (res.completed || res.aborted || res.timedOut) return false;
+  if (res.exitCode === 0) return false;
+  if ((res.toolCalls?.length || 0) !== 0) return false;
+  if ((res.eventCount || 0) !== 0) return false;
+  const errTxt = `${res.stderrTail || ''}\n${(res.errors || []).join('\n')}`;
+  return /does not exist/i.test(errTxt);
+}
+
+// V-16: remaining budget for the fresh-session retry; null when nothing is left
+// (never hand the retry a second full timeoutMs).
+export function planResumeRetry(sid, res, { timeoutMs = 0, elapsedMs = 0 } = {}) {
+  if (!sid || !shouldRetryResume(res)) return null;
+  const remainingMs = Math.max(0, Number(timeoutMs) - Math.max(0, Number(elapsedMs) || 0));
+  return remainingMs > 10_000 ? { remainingMs } : null;
+}
+
+// V-09: kill the detached DSH process group (sudo + dsh + children) before the
+// workspace is tarred for relay. POSIX only; returns whether a signal was sent.
+export function killDshGroup(pid) {
+  const n = Number(pid);
+  if (IS_WIN || !Number.isInteger(n) || n <= 1) return false;
+  try { process.kill(-n, 'SIGKILL'); return true; } catch { return false; }
+}
+
+// V-09: relay whenever the turn did not complete normally, a stopping condition
+// fired and the relay-round cap is not reached — regardless of filesSent.
+export function shouldRelay({
+  completedNormally = false, aborted = false, timeBudgetHit = false,
+  stepCount = 0, maxSteps = 100, hasPendingTodos = false,
+  relayRound = 0, maxRelayRounds = 12,
+} = {}) {
+  if (completedNormally || aborted) return false;
+  if (relayRound >= maxRelayRounds) return false;
+  return Boolean(timeBudgetHit || stepCount >= maxSteps || hasPendingTodos);
+}
+
+// V-08: incremental reader for the tg-mcp-server sent log. The runner keeps a
+// byte cursor (no truncation; the MCP child keeps appending), a trailing
+// partial line stays pending until its newline arrives, and entries are
+// deduped by fileId (same name + new fileId = a new, valid send).
+export function createSentLogReader() {
+  const state = { offset: 0, pending: '', seen: new Set() };
+  return {
+    get offset() { return state.offset; },
+    get pending() { return state.pending; },
+    reset() { state.offset = 0; state.pending = ''; state.seen.clear(); },
+    advance(bytes) { state.offset += Math.max(0, Number(bytes) || 0); },
+    consume(chunk) {
+      state.pending += chunk;
+      const out = [];
+      let idx;
+      while ((idx = state.pending.indexOf('\n')) >= 0) {
+        const line = state.pending.slice(0, idx).replace(/\r$/, '').trim();
+        state.pending = state.pending.slice(idx + 1);
+        if (!line) continue;
+        let e;
+        try { e = JSON.parse(line); } catch { continue; }
+        if (!e || typeof e !== 'object' || !e.fileName) continue;
+        const fn = String(e.fileName);
+        const id = e.fileId ? String(e.fileId) : '';
+        const key = id ? `id:${id}` : `name:${fn}`;
+        if (state.seen.has(key)) continue;
+        state.seen.add(key);
+        out.push({
+          fileId: id,
+          fileName: fn,
+          fileSize: Number(e.fileSize || 0),
+          relPath: e.relPath ? String(e.relPath) : fn,
+        });
+      }
+      return out;
+    },
+  };
 }

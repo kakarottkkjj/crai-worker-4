@@ -6,7 +6,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createShellIsolation } from './shell-isolation.mjs';
 import { finalDeliveryStatus, transferProgress } from './delivery-status.mjs';
-import { findDshBin, writeDshHome, runDshTask } from './dsh-driver.mjs';
+import { findDshBin, writeDshHome, runDshTask, createSentLogReader, shouldRelay, killDshGroup } from './dsh-driver.mjs';
 import { buildDshAgentsMd } from './dsh-agents-md.mjs';
 import { createWriteStream, openSync, closeSync, fchmodSync, realpathSync, lstatSync, existsSync, mkdtempSync, chmodSync, constants } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -44,7 +44,9 @@ let LANG_CODE = (process.env.TG_LANG || 'vi').trim().toLowerCase();
 const LANG_NAMES = { vi: 'Vietnamese (Tiếng Việt)', en: 'English', zh: 'Simplified Chinese (简体中文)', ru: 'Russian (Русский)' };
 let LANG_NAME = LANG_NAMES[LANG_CODE] || LANG_NAMES.vi;
 const WARM_IDLE_TIMEOUT_MS = 45 * 60_000;
-const VM_MAX_LIFE_MS = 335 * 60_000;
+// V-13: the job timeout is 350m counted from job start, while these budgets are
+// counted from runner start (after checkout/setup). 320m/300m leave >=30m margin.
+const VM_MAX_LIFE_MS = 320 * 60_000;
 
 const IS_WIN = process.platform === 'win32';
 const WORK_DIR = resolve(process.env.CRAI_WORK_DIR || (IS_WIN ? 'C:\\crai-work' : '/tmp/crai-sandbox-work'));
@@ -64,7 +66,7 @@ const MAX_STEPS = 100;
 const RELAY_ROUND = Math.max(0, Number(process.env.TG_RELAY_ROUND || 0) || 0);
 const MAX_RELAY_ROUNDS = 12;
 const RUNNER_STARTED_AT = Date.now();
-const RELAY_TIME_BUDGET_MS = 315 * 60_000;
+const RELAY_TIME_BUDGET_MS = 300 * 60_000;
 let spillCounter = 0;
 let todoSummaryLine = '';
 let hasPendingTodos = false;
@@ -78,6 +80,7 @@ const abortController = new AbortController();
 let heartbeatTimer = null;
 let heartbeatNow = null;
 let taskStartedAt = 0;
+let failureReportedKey = '';
 
 // Time left before the soft relay budget / hard VM lifetime cap.
 function remainingMs() {
@@ -260,6 +263,41 @@ async function tgCall(method, body) {
     return { ok: false };
   }
 }
+
+// V-20: single failure reporter for crashed tasks (initial, warm, top-level).
+// worker_failed:true lets the bot refund the reservation immediately instead of
+// waiting for reconcile; relay_round+repo let it match the reservation. Sent at
+// most once per task (status_msg_id:relay_round) and never includes secrets.
+async function reportFailure(reason) {
+  const key = `${STATUS_MSG_ID}:${RELAY_ROUND}`;
+  if (failureReportedKey === key) return false;
+  failureReportedKey = key;
+  const text = String(reason || 'unknown failure')
+    .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 400);
+  try {
+    await fetch(`${TG_PROXY_BASE}/sandbox-memory`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${BOT_TOKEN}` },
+      body: JSON.stringify({
+        chat_id: CHAT_ID,
+        run_id: process.env.GH_RUN_ID || '',
+        status_msg_id: STATUS_MSG_ID,
+        relay_round: RELAY_ROUND,
+        repo: process.env.GITHUB_REPOSITORY,
+        worker_failed: true,
+        report: `[runner] ${text}`,
+      }),
+      signal: AbortSignal.timeout(8_000),
+    });
+    return true;
+  } catch {
+    console.error('[runner] reportFailure POST failed');
+    return false;
+  }
+}
 const RUN_START_MS = Date.now();
 let stepCount = 0;
 let recentSteps = [];
@@ -272,6 +310,9 @@ let sentFilePaths = []; // relative paths (to WORK_DIR) parallel to sentFileName
 let inputFileNames = new Set(); // every downloaded user input name across warm rounds (never overwrite)
 let generatedReportName = ''; // reuse our own generated report name across warm rounds
 let sentDeliverables = []; // { fileId, fileName, fileSize } for free Telegram workspace continuity!
+// V-08: byte-offset cursor + fileId dedupe for the MCP sent log (reset whenever
+// the log itself is reset at the start of a DSH spawn).
+const sentLogReader = createSentLogReader();
 
 function formatElapsed() {
   const sec = Math.max(0, Math.floor((Date.now() - RUN_START_MS) / 1000));
@@ -2053,6 +2094,8 @@ async function runTask(warmRound = 0) {
       const dshSessionFile = join(RUNNER_PRIV_DIR, `dsh-session-${Number(STATUS_MSG_ID) || 0}.txt`);
       await prepareNobodyMetaDir(metaDir);
       try { await writeWorkFileNoFollow(sentLogPath, '', 0o666); } catch {}
+      // V-08: log truncated for this DSH spawn -> cursor and dedupe state reset too.
+      sentLogReader.reset();
       try { await writeWorkFileNoFollow(todoFilePath, '[]', 0o666); } catch {}
       await writeDshHome(dshHome, {
         apiBase: llmProxy.baseUrl,
@@ -2133,24 +2176,48 @@ async function runTask(warmRound = 0) {
         await updateStatus(line);
       };
       const consumeSentLog = async () => {
+        // V-08: read only the bytes appended since the last cursor position; never
+        // truncate the log while a turn is running (the MCP child keeps appending).
+        // A trailing partial line stays in the reader until its newline arrives.
+        let fh = null;
         try {
-          const raw = await readFile(sentLogPath, 'utf8');
-          const lines = raw.split(/\r?\n/).filter(Boolean);
-          for (const line of lines) {
-            let e;
-            try { e = JSON.parse(line); } catch { continue; }
-            if (!e?.fileName || sentFileNames.includes(e.fileName)) continue;
-            const fn = String(e.fileName);
-            const rel = e.relPath ? String(e.relPath) : fn;
-            if (!/\.(png|jpe?g|webp)$/i.test(fn)) filesSent++;
+          fh = await open(sentLogPath, 'r');
+          const st = await fh.stat();
+          // Someone replaced/truncated the log under us: restart from byte 0.
+          if (st.size < sentLogReader.offset) sentLogReader.reset();
+          const toRead = st.size - sentLogReader.offset;
+          if (toRead <= 0) return;
+          const buf = Buffer.alloc(toRead);
+          let filled = 0;
+          while (filled < toRead) {
+            const { bytesRead } = await fh.read(buf, filled, toRead - filled, sentLogReader.offset + filled);
+            if (!bytesRead) break;
+            filled += bytesRead;
+          }
+          if (filled <= 0) return;
+          sentLogReader.advance(filled);
+          const entries = sentLogReader.consume(buf.subarray(0, filled).toString('utf8'));
+          for (const e of entries) {
+            const fn = e.fileName;
+            const rel = e.relPath || fn;
+            const isImage = /\.(png|jpe?g|webp)$/i.test(fn);
+            if (!isImage) filesSent++;
             sentFileNames.push(fn);
             sentFilePaths.push(rel);
-            if (e.fileId && fn !== 'report.txt' && !/\.(png|jpe?g|webp)$/i.test(fn)) {
-              sentDeliverables.push({ fileId: String(e.fileId), fileName: fn, fileSize: Number(e.fileSize || 0) });
+            if (e.fileId && fn !== 'report.txt' && !isImage) {
+              // Same-name re-send with a new fileId: keep only the newest entry so
+              // sentDeliverables (last 3) always carries the latest upload.
+              const prevIdx = sentDeliverables.findIndex((d) => d.fileName === fn);
+              const deliverable = { fileId: e.fileId, fileName: fn, fileSize: e.fileSize };
+              if (prevIdx >= 0) sentDeliverables[prevIdx] = deliverable;
+              else sentDeliverables.push(deliverable);
             }
           }
-          try { await writeWorkFileNoFollow(sentLogPath, '', 0o666); } catch {}
-        } catch {}
+        } catch {
+          // Log missing/unreadable: keep the cursor so a later turn retries the read.
+        } finally {
+          if (fh) await fh.close().catch(() => {});
+        }
       };
       const consumeTodoFile = async () => {
         try {
@@ -2607,9 +2674,19 @@ async function runTask(warmRound = 0) {
     }
   }
 
-  // Auto-Relay: if time budget (~5h15m) or MAX_STEPS hit while work/todos remain unfinished,
-  // snapshot workspace to VPS and trigger the next continuation chunk seamlessly!
-  if (!completedNormally && !abortController.signal.aborted && (hasPendingTodos || (timeBudgetHit && filesSent === 0)) && RELAY_ROUND < MAX_RELAY_ROUNDS) {
+  // Auto-Relay (V-09): when the time budget (~5h) runs out, MAX_STEPS is hit or
+  // todos remain unfinished, snapshot the workspace to VPS and trigger the next
+  // continuation chunk seamlessly — regardless of how many files were already sent.
+  if (shouldRelay({
+    completedNormally,
+    aborted: abortController.signal.aborted,
+    timeBudgetHit,
+    stepCount,
+    maxSteps: MAX_STEPS,
+    hasPendingTodos,
+    relayRound: RELAY_ROUND,
+    maxRelayRounds: MAX_RELAY_ROUNDS,
+  })) {
     for (const j of bgJobs.values()) {
       if (!j.done) {
         try { j.child.kill('SIGKILL'); } catch {}
@@ -2617,6 +2694,16 @@ async function runTask(warmRound = 0) {
         if (!IS_WIN && j.jobTag) { try { shellIsolation.killJob(j.jobTag); } catch {} }
       }
     }
+    // V-09: the DSH turn settles when its direct child exits, but detached
+    // grandchildren (background jobs, the tg MCP bridge) can outlive it and keep
+    // writing. Kill the DSH process group and reap leftover uid-nobody processes
+    // BEFORE tarring so the snapshot is consistent.
+    const dshGroupKilled = killDshGroup(dshExit?.pid);
+    if (!IS_WIN) {
+      await execFileAsync('sudo', ['-n', '/usr/bin/pkill', '-KILL', '-u', 'nobody'], { timeout: 8_000 }).catch(() => {});
+    }
+    await logEvent('relay_stop', { dshPid: dshExit?.pid || 0, dshGroupKilled });
+    let relayed = false;
     try {
       const wsTar = join(RUNNER_PRIV_DIR, 'save_ws.tar.gz');
       if (IS_WIN) {
@@ -2661,6 +2748,8 @@ async function runTask(warmRound = 0) {
               run_id: process.env.GH_RUN_ID || '',
               status_msg_id: STATUS_MSG_ID,
               relaying: true,
+              relay_round: RELAY_ROUND,
+              repo: process.env.GITHUB_REPOSITORY,
               file_name: fileInfo?.name || RAW_FILE_NAME || '',
               prompt: USER_PROMPT,
               report: progNote,
@@ -2677,18 +2766,43 @@ async function runTask(warmRound = 0) {
               run_id: process.env.GH_RUN_ID || '',
               file_name: RAW_FILE_NAME,
               relay_round: RELAY_ROUND + 1,
+              repo: process.env.GITHUB_REPOSITORY,
               prompt: USER_PROMPT,
               model: MODEL,
               lang: LANG_CODE,
             }),
             signal: AbortSignal.timeout(15_000),
           });
-          if (relRes.ok && (await relRes.json()).ok) {
-            process.exit(0);
+          const relJson = await relRes.json().catch(() => null);
+          if (relRes.ok && relJson?.ok === true) {
+            relayed = true;
+          } else {
+            // V-09: a failed handoff must NOT exit(0); log it and fall through
+            // to the final report so the user still gets the summary.
+            console.error('[runner] relay handoff rejected:', relRes.status, String(relJson?.error || '').slice(0, 120));
+            await logEvent('relay_failed', { status: relRes.status, ok: relJson?.ok === true });
           }
+        } else {
+          console.error('[runner] relay workspace upload failed:', upRes.status);
+          await logEvent('relay_upload_failed', { status: upRes.status, bytes: wsBuf.length });
         }
+      } else {
+        await logEvent('relay_skipped', { bytes: wsBuf.length });
       }
-    } catch {}
+    } catch (e) {
+      console.error('[runner] relay snapshot failed:', String(e?.message || e).replace(/\s+/g, ' ').slice(0, 200));
+      await logEvent('relay_error', { error: String(e?.message || e).slice(0, 200) });
+    }
+    if (relayed) {
+      // The bot scheduled the next relay round. Exit cleanly after closing what
+      // process.exit would otherwise leak (LLM proxy, nobody-owned DSH_HOME).
+      try { if (llmProxy) await llmProxy.close(); } catch {}
+      if (dshHomeToClean && !IS_WIN) {
+        await shellIsolation.removeTree(dshHomeToClean).catch(() => {});
+        dshHomeToClean = '';
+      }
+      process.exit(0);
+    }
   }
 
   // If tool loop ended without a final text answer, force 1 final synthesis call
@@ -2919,7 +3033,7 @@ async function main() {
   if (canHeartbeat) startHeartbeat();
   await runTask(0);
 
-  // Keep VM warm & alive until idle timeout (45m) or VM max lifetime (335m)
+  // Keep VM warm & alive until idle timeout (45m) or VM max lifetime (320m)
   if (!canHeartbeat) return;
   let idleStartedAt = Date.now();
   while (!stopRequested && Date.now() - RUNNER_STARTED_AT < VM_MAX_LIFE_MS && Date.now() - idleStartedAt < WARM_IDLE_TIMEOUT_MS) {
@@ -2956,18 +3070,13 @@ async function main() {
       todoSummaryLine = '';
       hasPendingTodos = false;
       skillQueriesUsed = 0;
+      failureReportedKey = '';
       try {
         await runTask(warmRound);
-      } catch {
-        console.error('Warm task failed');
-        try {
-          await fetch(`${TG_PROXY_BASE}/sandbox-memory`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${BOT_TOKEN}` },
-            body: JSON.stringify({ chat_id: CHAT_ID, run_id: process.env.GH_RUN_ID || '', status_msg_id: STATUS_MSG_ID }),
-            signal: AbortSignal.timeout(8_000),
-          });
-        } catch {}
+      } catch (e) {
+        console.error('Warm task failed:', String(e?.message || e).replace(/\s+/g, ' ').slice(0, 300));
+        // V-20: unified failure report (worker_failed:true -> bot refunds now).
+        await reportFailure(`warm task failed: ${e?.message || e}`);
         await updateStatus('❌ Chưa thể hoàn tất tác vụ. Bấm nút bên dưới để thử lại.', true, true, true, RETRY_KB);
       }
       idleStartedAt = Date.now();
@@ -2990,7 +3099,10 @@ async function main() {
   }).catch(() => {});
 }
 
-main().catch(() => {
-  console.error('Task failed');
+main().catch(async (e) => {
+  console.error('Task failed:', String(e?.message || e).replace(/\s+/g, ' ').slice(0, 300));
+  // V-20: initial/top-level crash -> same failure report so the bot refunds
+  // immediately instead of waiting for reconcile. Deduped per task.
+  await reportFailure(`task failed: ${e?.message || e}`);
   process.exit(1);
 });

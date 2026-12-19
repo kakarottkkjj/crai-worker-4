@@ -302,30 +302,80 @@ async function handle(msg) {
 
 let buffer = '';
 const MAX_LINE = 16 * 1024 * 1024;
+// V-17: track in-flight handlers so stdin 'end' (dsh closing the pipe at turn
+// end) does not cut an upload/response short. Exit only once they drain.
+const pendingHandlers = new Set();
+const END_DRAIN_MS = 25_000;
+let discardingOversizedLine = false;
+let ending = false;
+
+function trackHandler(promise) {
+  const p = Promise.resolve(promise)
+    .catch((e) => console.error('[tg-mcp] handler error', e?.message || e))
+    .finally(() => pendingHandlers.delete(p));
+  pendingHandlers.add(p);
+  return p;
+}
+
+function handleLine(rawLine) {
+  const line = String(rawLine || '').trim();
+  if (!line) return;
+  if (line.length > MAX_LINE) {
+    send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Message too large' } });
+    return;
+  }
+  let msg;
+  try { msg = JSON.parse(line); } catch {
+    send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+    return;
+  }
+  trackHandler(handle(msg));
+}
+
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
-  buffer += chunk;
+  let data = chunk;
+  if (discardingOversizedLine) {
+    // Drop the rest of an already-rejected oversized line up to its newline.
+    const nl = data.indexOf('\n');
+    if (nl < 0) return;
+    discardingOversizedLine = false;
+    data = data.slice(nl + 1);
+    if (!data) return;
+  }
+  buffer += data;
   let idx;
   while ((idx = buffer.indexOf('\n')) >= 0) {
-    const line = buffer.slice(0, idx).trim();
+    handleLine(buffer.slice(0, idx));
     buffer = buffer.slice(idx + 1);
-    if (!line) continue;
-    if (line.length > MAX_LINE) {
-      send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Message too large' } });
-      continue;
-    }
-    let msg;
-    try { msg = JSON.parse(line); } catch {
-      send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
-      continue;
-    }
-    Promise.resolve(handle(msg)).catch((e) => console.error('[tg-mcp] handler error', e?.message || e));
+  }
+  // V-17: enforce MAX_LINE while accumulating, not only after a newline arrives.
+  if (buffer.length > MAX_LINE) {
+    buffer = '';
+    discardingOversizedLine = true;
+    send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Message too large' } });
   }
 });
-process.stdin.on('end', () => {
+process.stdin.on('end', async () => {
+  if (ending) return;
+  ending = true;
+  // A final unterminated line (bounded by the accumulation check above).
   if (buffer.trim()) {
-    try { Promise.resolve(handle(JSON.parse(buffer.trim()))).catch(() => {}); } catch {}
+    const rest = buffer;
+    buffer = '';
+    handleLine(rest);
   }
+  const deadline = Date.now() + END_DRAIN_MS;
+  while (pendingHandlers.size > 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  if (pendingHandlers.size > 0) {
+    console.error(`[tg-mcp] stdin ended with ${pendingHandlers.size} handler(s) still pending after ${END_DRAIN_MS}ms`);
+  }
+  // Make sure queued stdout writes are flushed before exiting.
+  await new Promise((resolveFlush) => {
+    try { process.stdout.write('', () => resolveFlush()); } catch { resolveFlush(); }
+  });
   process.exit(0);
 });
 process.stdin.on('error', () => process.exit(0));
