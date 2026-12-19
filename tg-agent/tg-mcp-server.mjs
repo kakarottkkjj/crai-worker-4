@@ -284,6 +284,53 @@ async function updateTodo(args) {
   return { text: `Todos updated (${done}/${normalized.length} completed).` };
 }
 
+// ---- Web tools (keyless: DuckDuckGo HTML search + Jina Reader fetch) ----
+const WEB_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
+async function webSearch(args) {
+  const q = String(args?.query || '').trim().slice(0, 240);
+  if (!q) return { text: 'Tool error: empty query', isError: true };
+  const out = [];
+  try {
+    const r = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`, {
+      headers: { 'User-Agent': WEB_UA, 'Accept-Language': 'en-US,en;q=0.9' },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (r.ok) {
+      const html = await r.text();
+      const re = /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+      let m;
+      while ((m = re.exec(html)) && out.length < 8) {
+        let href = m[1].replace(/&amp;/g, '&');
+        const uddg = href.match(/[?&]uddg=([^&]+)/);
+        if (uddg) { try { href = decodeURIComponent(uddg[1]); } catch {} }
+        const title = m[2].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+        const tail = html.slice(m.index, m.index + 2500);
+        const sm = tail.match(/class="result__snippet"[^>]*>([\s\S]*?)<\/(?:a|div)>/i);
+        const snip = sm ? sm[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 300) : '';
+        if (title && href) out.push(`${out.length + 1}. ${title}\n${href}${snip ? '\n' + snip : ''}`);
+      }
+    }
+  } catch {}
+  if (!out.length) return { text: `No web results for: ${q}` };
+  return { text: `Web search results for "${q}":\n\n` + out.join('\n\n') };
+}
+async function webFetch(args) {
+  const url = String(args?.url || '').trim();
+  if (!/^https?:\/\//i.test(url)) return { text: 'Tool error: url must start with http:// or https://', isError: true };
+  try {
+    const r = await fetch(`https://r.jina.ai/${url}`, { headers: { 'User-Agent': WEB_UA }, signal: AbortSignal.timeout(25000) });
+    if (r.ok) { const t = await r.text(); if (t && t.trim().length > 30) return { text: t.trim().slice(0, 12000) }; }
+  } catch {}
+  try {
+    const r = await fetch(url, { headers: { 'User-Agent': WEB_UA }, signal: AbortSignal.timeout(20000) });
+    const html = await r.text();
+    const txt = html.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    return { text: txt.slice(0, 12000) || 'Empty page' };
+  } catch (e) {
+    return { text: `Fetch failed: ${String(e?.message || e).slice(0, 200)}`, isError: true };
+  }
+}
+
 const TOOLS = [
   {
     name: 'send_file',
@@ -324,9 +371,19 @@ const TOOLS = [
           },
         },
       },
-      required: ['todos'],
-    },
+    required: ['todos'],
   },
+},
+{
+  name: 'web_search',
+  description: 'Search the live internet (DuckDuckGo) for up-to-date docs, APIs, error messages, CVEs, packer/library details. Prefer this over guessing.',
+  inputSchema: { type: 'object', properties: { query: { type: 'string', description: 'Concise search query' } }, required: ['query'] },
+},
+{
+  name: 'web_fetch',
+  description: 'Fetch a public webpage / docs page / GitHub README as clean Markdown text (Jina Reader, fallback plain HTML strip, up to 12KB).',
+  inputSchema: { type: 'object', properties: { url: { type: 'string', description: 'Public http:// or https:// URL' } }, required: ['url'] },
+},
 ];
 
 function send(msg) {
@@ -373,10 +430,12 @@ async function handle(msg) {
       const name = String(msg.params?.name || '');
       const args = msg.params?.arguments && typeof msg.params.arguments === 'object' ? msg.params.arguments : {};
       let out;
-      if (name === 'send_file') out = await sendFile(args);
-      else if (name === 'update_status') out = await updateStatus(args);
-      else if (name === 'update_todo') out = await updateTodo(args);
-      else {
+  if (name === 'send_file') out = await sendFile(args);
+  else if (name === 'update_status') out = await updateStatus(args);
+  else if (name === 'update_todo') out = await updateTodo(args);
+  else if (name === 'web_search') out = await webSearch(args);
+  else if (name === 'web_fetch') out = await webFetch(args);
+  else {
         reply(msg.id, { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true });
         return;
       }

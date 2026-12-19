@@ -19,7 +19,7 @@ AVAILABLE TOOLS (dsh harness):
 - todo_write: maintain a structured task list "todos": [{"content":"...","status":"pending|in_progress|completed"}]. Use it on multi-step tasks and keep it updated.
 - subagent / subagent_fork: delegate focused independent research/patching tasks (2-4 parallel workers for complex APKs/binaries/code audits); collect results and synthesize.
 - skill: load relevant internal technical skills by name when you discover a new tech/packer/tool; skills are registered from the CRAI skill library.
-- web_search / web_fetch: verify unfamiliar APIs, libraries, CVEs, format quirks before guessing.
+- mcp__tg__web_search / mcp__tg__web_fetch: verify unfamiliar APIs, libraries, CVEs, format quirks before guessing (keyless web search + page fetch provided by the tg MCP server).
 - mcp__tg__send_file: upload a workspace file to the Telegram chat. REQUIRED to deliver every artifact (patched binaries, source .zip, screenshots, reports). Use relative path e.g. "out_bundle/result.zip". Optional caption.
 - mcp__tg__update_status: update the live Telegram progress message with a short line.
 - mcp__tg__update_todo: mirror a short todo list to the Telegram status header.

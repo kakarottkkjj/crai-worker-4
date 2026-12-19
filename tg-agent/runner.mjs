@@ -1932,7 +1932,7 @@ async function runTask(warmRound = 0) {
         subagents: 'subagent (song song nhiều lời gọi trong 1 lượt)',
         bgStart: 'bash/pwsh với run_in_background=true',
         bgStatus: 'job_output/job_list',
-        web: 'web_search / web_fetch',
+        web: 'mcp__tg__web_search / mcp__tg__web_fetch',
         shell: 'bash (Linux) / pwsh (Windows)',
       }
     : {
