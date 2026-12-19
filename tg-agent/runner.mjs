@@ -1918,7 +1918,7 @@ async function runTask(warmRound = 0) {
           parts.push(turns.map((m) => `${m.role === 'assistant' ? 'AI' : 'User'}: ${String(m.content || '').trim()}`).join('\n\n'));
         }
         let joined = parts.join('\n\n');
-        if (joined.length > 15_000) joined = '...(truncated older turns)...\n' + joined.slice(-15_000);
+        if (joined.length > 60_000) joined = '...(truncated older turns)...\n' + joined.slice(-60_000);
         priorMemoryBlock = `\n\n[TRÍ NHỚ PHIÊN TRƯỚC — TIẾP TỤC TRỰC TIẾP TỪ CÁC PHÁT HIỆN NÀY, KHÔNG LÀM LẠI TỪ ĐẦU]\n${joined}\n[HẾT TRÍ NHỚ PHIÊN TRƯỚC]\n`;
       }
     }
