@@ -1090,5 +1090,149 @@
     "file": "writing-plans.md",
     "desc": "Use when you have a spec or requirements for a multi-step task, before touching code",
     "core": false
+  },
+  {
+    "id": "android-kernelsu-emulator-testing",
+    "file": "android-kernelsu-emulator-testing.md",
+    "desc": "Run, test, and debug root-required Android APKs, su callers, Magisk/KernelSU/Zygisk/LSPosed modules, and Frida runtime hooks on the headless Android 14 x86_64 KernelSU-Next emulator (crai-emu start-ksu, crai-emu ksu-install, crai-emu test, crai-emu snap, crai-emu tap) with realtime Telegram screenshots.",
+    "core": false
+  },
+  {
+    "id": "android-root-module-kernelsu",
+    "file": "android-root-module-kernelsu.md",
+    "desc": "Build, audit, debug, and package universal Android root modules for Magisk, KernelSU, KernelSU-Next, FinaSU, and APatch. Covers lifecycle hooks (customize.sh, post-fs-data.sh, post-mount.sh, service.sh, boot-completed.sh, action.sh, uninstall.sh), system.prop, sepolicy.rule, overlay/metamodule mounting differences, bootloop protection, and live testing via crai-emu start-ksu.",
+    "core": false
+  },
+  {
+    "id": "android-loader-crack",
+    "file": "android-loader-crack.md",
+    "desc": "Crack Android game-cheat \"online-auth loaders\" that validate a license key server-side, then stream + verify + dlopen the cheat module (e.g. libtgpa.so / \"AOV Universal Loader\" / libhack.so style). Use for: keyless login via fake WSS server, recovering/ bypassing HKDF/XChaCha/Ed25519 in the module-delivery protocol, Frida call-site HKDF capture, Ghidra headless reverse of the Rust loader, binary-patching the loader to skip tag/decrypt/hash/sig checks, fake-server module streaming, dlopen memfd/jit-cache crashes, device_limit_exceeded, and packaging the result. Triggers: loader key, fake server, module stream, libtgpa, keyed loader, server-streamed module, nbc-auth, chunk_hash, lib_sig, device_limit, dlopen e_shstrndx, keyless cheat.",
+    "core": false
+  },
+  {
+    "id": "libtgpa-rust-jni-cheat-loader",
+    "file": "libtgpa-rust-jni-cheat-loader.md",
+    "desc": "libtgpa.so: Rust JNI Cheat Loader — Auth-v2 Crypto, Dobby Hooks, memfd Module Delivery. Tags: reverse-engineering, rust, android, jni, dobby, x25519, hkdf, chacha20, anti-frida, ghidra",
+    "core": false
+  },
+  {
+    "id": "pairip-split-apk-vip-patch",
+    "file": "pairip-split-apk-vip-patch.md",
+    "desc": "Merging Split APKs + PairIP License Patch + 16K Align Recipe. Tags: android, pairip, apktool, split-apk, patching, smali",
+    "core": false
+  },
+  {
+    "id": "aimking-dex2c-vip-gate",
+    "file": "aimking-dex2c-vip-gate.md",
+    "desc": "Dex2c Obfuscation + Server-Side VIP Gate Fingerprint (AimKing 3.6.8). Tags: android, reverse-engineering, dex2c, native-analysis, frida, apk, packer",
+    "core": false
+  },
+  {
+    "id": "android-arm64-static-exec-absence-audit",
+    "file": "android-arm64-static-exec-absence-audit.md",
+    "desc": "Statically Proving Absence of Shell/Destructive Exec in Stripped Android arm64 NDK Binaries. Tags: reverse-engineering, android, arm64, elf, static-analysis, malware-triage",
+    "core": false
+  },
+  {
+    "id": "android-keymapper-jni-evdev-re",
+    "file": "android-keymapper-jni-evdev-re.md",
+    "desc": "Android Key-Mapper RE: R8, PairIP, Encrypted JNI, evdev Grab. Tags: android-re, jni, evdev, jadx, ghidra, r8, pairip, input-injection",
+    "core": false
+  },
+  {
+    "id": "android-loader-splitmix64-decoy-triage",
+    "file": "android-loader-splitmix64-decoy-triage.md",
+    "desc": "Android Cheat-Loader APK: splitmix64 String Decrypt + Decoy Blob Triage. Tags: android, reverse-engineering, string-decryption, splitmix64, unicorn, root-loader, triage",
+    "core": false
+  },
+  {
+    "id": "android-rekg-native-register-natives-multiso",
+    "file": "android-rekg-native-register-natives-multiso.md",
+    "desc": "Android Native RE: Multi-.so RegisterNatives + Signature Gate. Tags: android, reverse-engineering, jadx, apktool, register-natives, jni, uinput, r8, repackage, packer",
+    "core": false
+  },
+  {
+    "id": "android-unsigned-core-manifest-substitution",
+    "file": "android-unsigned-core-manifest-substitution.md",
+    "desc": "Android Server-Gated Core: Substitute Payload When Manifest Is Unsigned. Tags: android, frida, tls-pinning, native-obfuscation, apk-patching, licensing",
+    "core": false
+  },
+  {
+    "id": "apk-client-key-vs-server-forgery",
+    "file": "apk-client-key-vs-server-forgery.md",
+    "desc": "APK Client Key ≠ Server Forge: Classify Before Assuming. Tags: apk-reversing, protocol-reversing, x25519, tls-pinning, native-blob, frida",
+    "core": false
+  },
+  {
+    "id": "apk-dex-license-gate-playbook",
+    "file": "apk-dex-license-gate-playbook.md",
+    "desc": "APK License-Gate Triage, In-Place Dex Patching & Server-Backed License Design. Tags: apk, dex, license-bypass, frida, ed25519, reverse-engineering",
+    "core": false
+  },
+  {
+    "id": "apk-native-splitmix64-string-decrypt",
+    "file": "apk-native-splitmix64-string-decrypt.md",
+    "desc": "APK Native RE: splitmix64 Keystream String Decryption + Unrecoverable Blob Triage. Tags: android, reverse-engineering, native-re, splitmix64, string-decryption, ghidra, tls-pinning, apk",
+    "core": false
+  },
+  {
+    "id": "elf-sectionless-bloat-triage",
+    "file": "elf-sectionless-bloat-triage.md",
+    "desc": "Sectionless ELF Bloat Triage + Android Root Launcher Recon. Tags: elf, ghidra, android, magisk, anti-analysis",
+    "core": false
+  },
+  {
+    "id": "lsposed-module-r8-deobf",
+    "file": "lsposed-module-r8-deobf.md",
+    "desc": "Reversing LSPosed Modules Against R8-Obfuscated Target. Tags: lsposed, r8, jadx, dexkit, xposed, apk-reversing",
+    "core": false
+  },
+  {
+    "id": "nbc-auth-v2-fake-server",
+    "file": "nbc-auth-v2-fake-server.md",
+    "desc": "Fake-Server License Emulation for Rust X25519/XChaCha20 Loader (nbc-auth-v2). Tags: reverse-engineering, rust, x25519, hkdf, xchacha20, websocket, license-emulation, android-elf",
+    "core": false
+  },
+  {
+    "id": "nmmp-dex2c-android-unpack",
+    "file": "nmmp-dex2c-android-unpack.md",
+    "desc": "nmmp/nmm-protect Dex-VM Packer Triage (Android). Tags: android, packer, dex2c, reverse-engineering, ghidra, frida",
+    "core": false
+  },
+  {
+    "id": "pairip-license-nop-apks-split-merge",
+    "file": "pairip-license-nop-apks-split-merge.md",
+    "desc": "NOP PairIP license check in DEX + merge Play .apks bundle. Tags: android, pairip, apks, apkeditor, dex-patching, apksigner",
+    "core": false
+  },
+  {
+    "id": "rust-android-loader-re",
+    "file": "rust-android-loader-re.md",
+    "desc": "Reversing Stripped Rust Android Loader .so. Tags: reverse-engineering, rust, android, ghidra, jni",
+    "core": false
+  },
+  {
+    "id": "rust-arm64-stripped-recovery",
+    "file": "rust-arm64-stripped-recovery.md",
+    "desc": "Reversing Stripped Rust ARM64 .so (Ghidra + eh_frame + panic literals). Tags: reverse-engineering, rust, arm64, ghidra, jni, elf, decompilation",
+    "core": false
+  },
+  {
+    "id": "tauri-rust-offline-hmac-license-re",
+    "file": "tauri-rust-offline-hmac-license-re.md",
+    "desc": "Tauri/Rust Offline HMAC License Scheme — RE Playbook. Tags: tauri, rust, license, hmac-sha256, unicorn, reverse-engineering, rdata-keys",
+    "core": false
+  },
+  {
+    "id": "tx1-hmac-license-key-extraction",
+    "file": "tx1-hmac-license-key-extraction.md",
+    "desc": "TX1 HMAC License Key Extraction & Keygen. Tags: reverse-engineering, licensing, hmac, keygen, static-analysis",
+    "core": false
+  },
+  {
+    "id": "xposed-string-xor-sha256-decoder",
+    "file": "xposed-string-xor-sha256-decoder.md",
+    "desc": "Xposed Module Custom String Obfuscation (Base64 + SHA256 XOR Keystream). Tags: android, xposed, string-obfuscation, reverse-engineering, jadx, smali",
+    "core": false
   }
 ]
