@@ -956,8 +956,8 @@ jobs:
           TG_RELAY_ROUND: ${{ inputs.relay_round }}
           CRAI_ENGINE: dsh
           CRAI_DSH_PERMISSION_MODE: danger-full-access
-          CRAI_DSH_CONTEXT_WINDOW: '256000'
-          CRAI_DSH_MAX_TOKENS: '32768'
+      CRAI_DSH_CONTEXT_WINDOW: '512000'
+      CRAI_DSH_MAX_TOKENS: '65536'
           NODE_PATH: /tmp/pw-tools/node_modules
           DATA_PYTHON: /tmp/pw-tools/data-venv/bin/python
         run: node tg-agent/runner.mjs
@@ -1081,8 +1081,8 @@ jobs:
           TG_RELAY_ROUND: ${{ inputs.relay_round }}
           CRAI_ENGINE: dsh
           CRAI_DSH_PERMISSION_MODE: danger-full-access
-          CRAI_DSH_CONTEXT_WINDOW: '256000'
-          CRAI_DSH_MAX_TOKENS: '32768'
+      CRAI_DSH_CONTEXT_WINDOW: '512000'
+      CRAI_DSH_MAX_TOKENS: '65536'
         run: node tg-agent/runner.mjs
 
   report-sandbox-failure:

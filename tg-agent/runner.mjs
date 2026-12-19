@@ -2102,8 +2102,8 @@ async function runTask(warmRound = 0) {
         model: MODEL,
         skillsDir: skillsDirForDsh,
         mcpServerPath: mcpServerForDsh,
-        contextWindow: Number(process.env.CRAI_DSH_CONTEXT_WINDOW || 256000),
-        maxTokens: Number(process.env.CRAI_DSH_MAX_TOKENS || 32768),
+        contextWindow: Number(process.env.CRAI_DSH_CONTEXT_WINDOW || 512000),
+        maxTokens: Number(process.env.CRAI_DSH_MAX_TOKENS || 65536),
         agentsMd: buildDshAgentsMd({ workDir: WORK_DIR, isWin: IS_WIN, langName: LANG_NAME }),
       });
       if (!IS_WIN) {
@@ -2279,7 +2279,27 @@ async function runTask(warmRound = 0) {
           return r;
         },
       };
-      const dshRes = await dshCtx.runFollowup(userTask, { overwriteReply: true });
+      const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+      // Transient upstream failures (Cloudflare 502/503/504, provider 429, timeouts)
+      // must not throw away a whole sandbox task: retry the DSH turn in the same
+      // session with backoff before giving up.
+      const TRANSIENT_UPSTREAM_RE = /(^|[^0-9])(502|503|504|429)([^0-9]|$)|bad gateway|gateway time-?out|overloaded|upstream (?:error|timeout)|fetch failed|ETIMEDOUT|ECONNRESET|socket hang up|too many requests|temporarily unavailable/i;
+      let dshRes = await dshCtx.runFollowup(userTask, { overwriteReply: true });
+      let transientRetries = 0;
+      while (!dshRes.completed && transientRetries < 2 && !dshRes.timedOut && !dshRes.aborted && !abortController.signal.aborted) {
+        const tErr = (dshRes.errors || []).join('; ') || dshRes.finalReason?.error?.message || '';
+        if (!TRANSIENT_UPSTREAM_RE.test(String(tErr))) break;
+        transientRetries++;
+        const waitMs = transientRetries === 1 ? 8000 : 20000;
+        console.error(`[runner] transient upstream error (retry ${transientRetries}/2 in ${waitMs}ms): ${String(tErr).slice(0, 200).replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')}`);
+        await updateStatus(`🔁 Lỗi API tạm thời — thử lại lần ${transientRetries}/2 sau ${Math.round(waitMs / 1000)}s...`, true).catch(() => {});
+        await sleepMs(waitMs);
+        if (abortController.signal.aborted || remainingMs() <= 5000) break;
+        dshRes = await dshCtx.runFollowup(
+          `The previous turn was interrupted by a transient upstream/API error (${String(tErr).slice(0, 200)}). Continue the user task from where you stopped. Do not repeat completed steps. If finished, send any missing deliverables via mcp__tg__send_file and give the final concise report.`,
+          { resumed: true, overwriteReply: false },
+        );
+      }
       if (!dshRes.completed) {
         const errTxt = (dshRes.errors || []).join('; ') || dshRes.finalReason?.error?.message || dshStderrTail.slice(-500);
         console.error('[runner] dsh turn did not complete:', String(errTxt).slice(0, 500).replace(/Bearer\s+\S+/gi, 'Bearer [redacted]'));
