@@ -2260,7 +2260,7 @@ async function runTask(warmRound = 0) {
           if (t.length > 20) pushStatus(`💬 ${safeProgressText(t.slice(0, 100), 'Đang phân tích...')}`).catch(() => {});
         }
       };
-      const buildPrompt = (text) => `${text}\n\n[Quan trọng: Mọi file làm việc nằm trong workspace hiện tại; dùng đường dẫn tương đối khi gọi mcp__tg__send_file. Kết thúc bằng báo cáo ngắn gọn bằng ${LANG_NAME}.]`;
+  const buildPrompt = (text) => `${text}\n\n[Quan trọng: Mọi file làm việc nằm trong workspace hiện tại; dùng đường dẫn tương đối khi gọi mcp__tg__send_file. Kết thúc bằng báo cáo ngắn gọn bằng ${LANG_NAME}.\nKIỂM TRA TRƯỚC KHI GIAO (bắt buộc): trước khi báo hoàn thành, hãy tự kiểm tra lại kết quả bằng chứng thật — mở/đọc lại file thành phẩm, chạy thử/test/build nếu có thể, đối chiếu từng yêu cầu gốc của người dùng. Chỉ giao những file đã kiểm tra; gửi mọi deliverable qua mcp__tg__send_file. Nếu có phần chưa làm được hoặc chưa chắc chắn, nói rõ giới hạn đó thay vì nhận là hoàn thành.]`;
       // Linux: every DSH turn is launched via `sudo -n -u nobody` with the full
       // allowlisted dshEnv. detached (set in dsh-driver) makes killTree(-pid) reach
       // sudo + dsh + its children. Windows keeps the plain current-user spawn.
