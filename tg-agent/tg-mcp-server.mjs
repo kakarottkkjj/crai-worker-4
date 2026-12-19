@@ -16,6 +16,13 @@ const STATUS_MSG_ID = Number(process.env.TG_STATUS_MSG_ID || 0);
 const SENT_LOG = (process.env.CRAI_TG_SENT_LOG || '').trim();
 const TODO_FILE = (process.env.CRAI_TODO_FILE || '').trim();
 const CHUNK_SIZE = 32 * 1024 * 1024;
+const MAX_TG_FILE_BYTES = 2 * 1024 * 1024 * 1024; // upload v2 pre-check (hard ceiling)
+const UPLOAD_ATTEMPTS = 3;            // per chunk / per finish: total attempts on network error, 429, 5xx
+const UPLOAD_SIZE_REPAIRS = 3;        // finish 409 size_mismatch -> resend remaining bytes -> retry finish
+const UPLOAD_OFFSET_FIXES = 8;        // 409 offset_mismatch -> reset offset -> reread (loop guard)
+const UPLOAD_FINISHING_RETRIES = 6;   // 409 finishing -> backoff retry (per chunk / per finish)
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const backoffMs = (attempt) => Math.min(4000, 300 * attempt);
 const PROTOCOL_VERSIONS = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05', '2024-10-07']);
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 
@@ -92,64 +99,156 @@ async function sendFile(args) {
   let st;
   try { st = await stat(abs); } catch { return { isError: true, text: `Tool error: file not found: ${args?.path}` }; }
   if (!st.isFile() || st.size === 0) return { isError: true, text: 'No non-empty result file to send.' };
+  if (st.size > MAX_TG_FILE_BYTES) {
+    return { isError: true, text: `File too large (${st.size} bytes; upload limit is ${MAX_TG_FILE_BYTES} bytes).` };
+  }
   const fn = basename(abs);
   const rel = relative(resolve(WORK_DIR), abs);
   const relPath = rel && !rel.startsWith('..') ? rel.replace(/\\/g, '/') : fn;
+  const caption = String(args?.caption || '').slice(0, 1000);
   const uid = randomBytes(12).toString('hex');
   const fh = await open(abs, 'r');
   try {
     let offset = 0;
-    while (offset < st.size) {
-      const len = Math.min(CHUNK_SIZE, st.size - offset);
-      const buf = Buffer.alloc(len);
-      let filled = 0;
-      while (filled < len) {
-        const { bytesRead } = await fh.read(buf, filled, len - filled, offset + filled);
-        if (!bytesRead) return { isError: true, text: 'Result file changed before upload completed.' };
-        filled += bytesRead;
+    let sizeRepairs = 0;
+    uploadLoop: while (true) {
+      let offsetFixes = 0;
+      chunkLoop: while (offset < st.size) {
+        const len = Math.min(CHUNK_SIZE, st.size - offset);
+        const buf = Buffer.alloc(len);
+        let filled = 0;
+        while (filled < len) {
+          const { bytesRead } = await fh.read(buf, filled, len - filled, offset + filled);
+          if (!bytesRead) return { isError: true, text: 'Result file changed before upload completed.' };
+          filled += bytesRead;
+        }
+        let attempt = 1;
+        let finishingWaits = 0;
+        for (;;) {
+          let cr;
+          try {
+            cr = await fetch(`${TG_PROXY_BASE}/upload-chunk?id=${uid}&offset=${offset}`, {
+              method: 'POST',
+              headers: {
+                'Authorization': `Bearer ${CAP}`,
+                'Content-Type': 'application/octet-stream',
+              },
+              body: buf,
+              signal: AbortSignal.timeout(180_000),
+            });
+          } catch (e) {
+            if (attempt >= UPLOAD_ATTEMPTS) return { isError: true, text: `Upload failed: ${String(e?.message || e)}` };
+            await sleep(backoffMs(attempt++));
+            continue;
+          }
+          if (cr.status === 413) return { isError: true, text: 'File too large (server rejected upload with HTTP 413).' };
+          let j = null;
+          if (cr.ok || cr.status === 409) { try { j = await cr.json(); } catch {} }
+          if (cr.status === 409) {
+            if (j?.error === 'offset_mismatch') {
+              const expected = Number(j.expected);
+              if (Number.isInteger(expected) && expected >= 0 && expected <= st.size && expected !== offset && offsetFixes < UPLOAD_OFFSET_FIXES) {
+                offsetFixes++;
+                offset = expected;
+                continue chunkLoop;
+              }
+              return { isError: true, text: `Upload offset mismatch (server expected ${String(j.expected)}).` };
+            }
+            if (j?.error === 'finishing') {
+              if (finishingWaits < UPLOAD_FINISHING_RETRIES) {
+                finishingWaits++;
+                await sleep(500 * finishingWaits);
+                continue;
+              }
+              return { isError: true, text: 'Upload is still finishing on the server. Try again shortly.' };
+            }
+            return { isError: true, text: `Failed to upload file (HTTP 409${j?.error ? ' ' + j.error : ''}).` };
+          }
+          if (cr.status === 429 || cr.status >= 500) {
+            if (attempt >= UPLOAD_ATTEMPTS) return { isError: true, text: `Failed to upload file (HTTP ${cr.status}).` };
+            await sleep(backoffMs(attempt++));
+            continue;
+          }
+          if (!cr.ok) return { isError: true, text: `Failed to upload file (HTTP ${cr.status}).` };
+          if (!j || j.ok !== true) return { isError: true, text: 'Upload response was not ok.' };
+          if (Number.isFinite(j.size)) {
+            if (j.size <= offset || j.size > st.size) return { isError: true, text: 'Upload server reported an unexpected size.' };
+            offset = j.size;
+          } else {
+            // Bot older than upload v2: no size in the reply, keep the append-at-end arithmetic.
+            offset += len;
+          }
+          break;
+        }
       }
-      const cr = await fetch(`${TG_PROXY_BASE}/upload-chunk?id=${uid}`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${CAP}`,
-          'Content-Type': 'application/octet-stream',
-        },
-        body: buf,
-        signal: AbortSignal.timeout(180_000),
-      });
-      if (!cr.ok) return { isError: true, text: `Failed to upload file (HTTP ${cr.status}).` };
-      offset += len;
+
+      let attempt = 1;
+      let finishingWaits = 0;
+      for (;;) {
+        let fr;
+        try {
+          fr = await fetch(`${TG_PROXY_BASE}/upload-finish`, {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${CAP}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              id: uid,
+              chat_id: CHAT_ID,
+              filename: fn,
+              caption,
+              size: st.size,
+            }),
+            signal: AbortSignal.timeout(600_000),
+          });
+        } catch (e) {
+          if (attempt >= UPLOAD_ATTEMPTS) return { isError: true, text: `Send finish failed: ${String(e?.message || e)}` };
+          await sleep(backoffMs(attempt++));
+          continue;
+        }
+        if (fr.status === 409) {
+          let j = null;
+          try { j = await fr.json(); } catch {}
+          if (j?.error === 'size_mismatch') {
+            const actual = Number(j.actual);
+            if (Number.isInteger(actual) && actual >= 0 && actual < st.size && sizeRepairs < UPLOAD_SIZE_REPAIRS) {
+              sizeRepairs++;
+              offset = actual;
+              continue uploadLoop;
+            }
+            return { isError: true, text: `Upload size mismatch (server has ${String(j.actual)} of ${st.size} bytes).` };
+          }
+          if (j?.error === 'finishing') {
+            if (finishingWaits < UPLOAD_FINISHING_RETRIES) {
+              finishingWaits++;
+              await sleep(500 * finishingWaits);
+              continue;
+            }
+            return { isError: true, text: 'Upload is still finishing on the server. Try again shortly.' };
+          }
+          if (j?.error === 'already_finished') return { isError: true, text: 'Upload was already finished on the server.' };
+          return { isError: true, text: `Failed to send file (HTTP 409${j?.error ? ' ' + j.error : ''}).` };
+        }
+        if (fr.status === 429 || fr.status >= 500) {
+          if (attempt >= UPLOAD_ATTEMPTS) return { isError: true, text: `Failed to send file (HTTP ${fr.status}).` };
+          await sleep(backoffMs(attempt++));
+          continue;
+        }
+        const j = await fr.json().catch(() => ({ ok: false }));
+        const photoArr = Array.isArray(j?.result?.photo) ? j.result.photo : [];
+        const docId = j?.result?.document?.file_id || photoArr[photoArr.length - 1]?.file_id;
+        if (fr.ok && j?.ok === true && typeof docId === 'string' && docId.trim()) {
+          await appendSent({ fileId: docId, fileName: fn, fileSize: st.size, relPath, ts: Date.now() });
+          return { text: `Sent ${fn} (${st.size} bytes) to Telegram.` };
+        }
+        return { isError: true, text: `Failed to send file (HTTP ${fr.status}).` };
+      }
     }
   } catch (e) {
     return { isError: true, text: `Upload failed: ${String(e?.message || e)}` };
   } finally {
     await fh.close().catch(() => {});
-  }
-  try {
-    const fr = await fetch(`${TG_PROXY_BASE}/upload-finish`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${CAP}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        id: uid,
-        chat_id: CHAT_ID,
-        filename: fn,
-        caption: String(args?.caption || '').slice(0, 1000),
-      }),
-      signal: AbortSignal.timeout(600_000),
-    });
-    const j = await fr.json().catch(() => ({ ok: false }));
-    const photoArr = Array.isArray(j?.result?.photo) ? j.result.photo : [];
-    const docId = j?.result?.document?.file_id || photoArr[photoArr.length - 1]?.file_id;
-    if (fr.ok && j?.ok === true && typeof docId === 'string' && docId.trim()) {
-      await appendSent({ fileId: docId, fileName: fn, fileSize: st.size, relPath, ts: Date.now() });
-      return { text: `Sent ${fn} (${st.size} bytes) to Telegram.` };
-    }
-    return { isError: true, text: `Failed to send file (HTTP ${fr.status}).` };
-  } catch (e) {
-    return { isError: true, text: `Send finish failed: ${String(e?.message || e)}` };
   }
 }
 
